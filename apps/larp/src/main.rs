@@ -17,6 +17,7 @@ mod shader;
 mod subrender;
 mod translate;
 mod weather;
+mod whisky;
 
 use std::path::PathBuf;
 
@@ -178,7 +179,11 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    // The arm file's settings go in before logging starts (an arm may set
+    // `LARP_LOG`) and while this is the only thread.
+    let arm_file = whisky::apply();
     larp_core::logging::init();
+    whisky::report(&arm_file);
     // Logs the whole marker so link-time optimisation cannot drop its text.
     tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
     larp_tracy::thread_name("larp-main");
