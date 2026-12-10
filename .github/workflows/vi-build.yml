@@ -19,8 +19,9 @@ name: vi-build
 #             only code generation differs, which is enough for PR feedback.
 #
 # Pull requests default to `fast`; pushes to main/vi/** and manual runs default
-# to `release`. Tests are not run: scripts/ and README document no GPU-free
-# Windows test command, and build-release.ps1 only builds.
+# to `release`. After the exe is uploaded, the library unit tests of larp-gpu
+# and larp-hle run (no GPU needed for them); a failure fails the job but the
+# artifact is already kept for the tester.
 #
 # dxc.exe comes from the Windows SDK that windows-latest already has, found in
 # the same order as the release script; nothing is downloaded and no secret is
@@ -190,3 +191,11 @@ jobs:
             target/x86_64-pc-windows-msvc/release/vodka.exe.sha256
           retention-days: 14
           if-no-files-found: error
+
+      - name: Unit tests (larp-gpu, larp-hle)
+        shell: pwsh
+        run: |
+          # Default release profile (thin LTO): the fat-LTO settings of the
+          # build step were set only in that step's process.
+          Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+          cargo test --release --locked -p larp-gpu -p larp-hle --lib --target $env:TARGET
