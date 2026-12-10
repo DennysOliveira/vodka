@@ -192,6 +192,16 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      # The layer loads these from the folder beside vodka.exe, so a build that
+      # changes a replacement shader ships only together with this folder.
+      - name: Upload shader-replace
+        uses: actions/upload-artifact@v4
+        with:
+          name: shader-replace-${{ github.sha }}
+          path: target/shader-replace/
+          retention-days: 14
+          if-no-files-found: error
+
       - name: Unit tests (larp-gpu, larp-hle)
         shell: pwsh
         run: |
