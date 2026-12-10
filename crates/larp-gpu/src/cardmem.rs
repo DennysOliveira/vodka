@@ -34,7 +34,10 @@
 //!   title retry refused loads tens of thousands of times a frame and shed
 //!   slowly, so nothing here moves it; the player can ask for coarser
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
-//!   title then streams by its own level choice;
+//!   title then streams by its own level choice; and on a card whose budget
+//!   is short ([`auto_drop`]) the layer takes a level off by itself while the
+//!   use stays over the target and the PC's shared memory keeps growing
+//!   ([`auto_step`]), and gives it back once the card has room again;
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
@@ -114,6 +117,10 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// The PC's memory shared with the card in use: where the system moves
+    /// what does not fit on the card, and what the card then reads over the
+    /// bus ([`auto_step`]).
+    pub(crate) shared: u64,
 }
 
 impl Figures {
@@ -141,6 +148,18 @@ const RESERVE_MOST: u64 = 1 << 30;
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
 
+/// The looks of the auto drop's two windows ([`auto_step`]).
+struct Auto {
+    /// The use over the target since, and the looks counted then.
+    over: Option<(Instant, u32)>,
+    /// The shared memory in use when that window began.
+    over_shared: u64,
+    /// The use at least [`STEP_UP_ROOM`] under the target since.
+    under: Option<Instant>,
+}
+
+const AUTO: Auto = Auto { over: None, over_shared: 0, under: None };
+
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then.
 struct Look {
@@ -149,9 +168,11 @@ struct Look {
     figures: Option<Figures>,
     heaps: u64,
     placed: u64,
+    /// The windows of the streamed texture detail's steps ([`auto_step`]).
+    auto: Auto,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0, auto: AUTO });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
@@ -159,7 +180,15 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 fn look() -> (Option<Figures>, u64) {
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut l);
-    (l.figures, l.heaps)
+    let out = (l.figures, l.heaps);
+    drop(l);
+    // Asked for outside the look's lock: the store's trim asks this module
+    // for figures, and its own per-frame trim is running under its lock when
+    // it does (`crate::mips` `trim_kept`).
+    if TRIM_PENDING.swap(false, Relaxed) {
+        crate::mips::trim_kept();
+    }
+    out
 }
 
 fn refresh_look(l: &mut Look) {
@@ -168,10 +197,11 @@ fn refresh_look(l: &mut Look) {
         return;
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, _, shared]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
+        shared,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
@@ -179,6 +209,37 @@ fn refresh_look(l: &mut Look) {
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
+    }
+    if let Some(f) = l.figures.filter(|f| auto_drop(*f))
+        && let Some(down) = auto_step(&mut l.auto, f, Instant::now())
+    {
+        let steps = AUTO_STEPS.load(Relaxed);
+        AUTO_STEPS.store(if down { steps + 1 } else { steps.saturating_sub(1) }, Relaxed);
+        apply_drop();
+        let mb = |b: u64| b >> 20;
+        if down {
+            TRIM_PENDING.store(true, Relaxed);
+            tracing::info!(
+                "card memory: the use stayed over the target for {} s with the PC's shared memory growing: the streamed \
+                 textures step down to {steps} of at most {MOST_TEXTURE_DROP} levels below the title's choice ({} MB in \
+                 use, target {} MB, {} MB shared); the kept textures are dropped for it",
+                OVER_FOR.as_secs(),
+                mb(f.used),
+                mb(f.target()),
+                mb(f.shared),
+            );
+        } else {
+            tracing::info!(
+                "card memory: the use stayed at least {} MB under the target for {} s: the streamed textures step back \
+                 up to {steps} of at most {MOST_TEXTURE_DROP} levels below the title's choice ({} MB in use, target \
+                 {} MB, {} MB shared)",
+                mb(STEP_UP_ROOM),
+                UNDER_FOR.as_secs(),
+                mb(f.used),
+                mb(f.target()),
+                mb(f.shared),
+            );
+        }
     }
 }
 
@@ -200,12 +261,33 @@ static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The player's own texture detail; the auto drop's steps are added to it.
+static PLAYER_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// The steps [`auto_step`] has taken below the player's detail, 0 to
+/// [`MOST_TEXTURE_DROP`].
+static AUTO_STEPS: AtomicU64 = AtomicU64::new(0);
+
 /// The player's texture detail: `levels` below the title's choice.
 pub fn ask_texture_drop(levels: u32) {
-    let levels = levels.min(MOST_TEXTURE_DROP);
+    PLAYER_DROP.store(u64::from(levels.min(MOST_TEXTURE_DROP)), Relaxed);
+    let levels = effective_drop();
     if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
         tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
     }
+}
+
+/// The levels below the title's choice in force: the player's with the auto
+/// drop's steps, at most [`MOST_TEXTURE_DROP`] (the bands are four, and the
+/// coarsest stays).
+fn effective_drop() -> u32 {
+    (PLAYER_DROP.load(Relaxed) + AUTO_STEPS.load(Relaxed)).min(u64::from(MOST_TEXTURE_DROP)) as u32
+}
+
+/// Puts [`effective_drop`] in force, said by the caller (a step of the auto
+/// drop has a line of its own).
+fn apply_drop() {
+    TEXTURE_DROP.store(u64::from(effective_drop()), Relaxed);
 }
 
 /// The most levels [`ask_texture_drop`] takes: the bands are four, and the
@@ -331,6 +413,111 @@ pub(crate) fn tight_budget() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// A step of the auto drop asks for the kept textures' trim once more
+/// ([`crate::mips`] `trim_kept`): asked for after the look's lock is let go,
+/// since the store's trim asks this module for figures under its own.
+static TRIM_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A step down needs the use over the target for at least this long, with
+/// the shared memory grown by [`SHARED_GROWTH`] since the window began: the
+/// card is spilling, not merely full.
+const OVER_FOR: Duration = Duration::from_secs(2);
+/// The looks over the target a step down needs at least: a load stalls the
+/// frames, and the figures are then asked every [`HELD`], so a window of
+/// time alone would count it.
+const OVER_LOOKS: u32 = 8;
+/// The shared memory's growth over a window that says the card is spilling:
+/// the guardrail's own scale (512 MB), a sixteenth of it.
+const SHARED_GROWTH: u64 = 16 << 20;
+/// The use under the target, for [`UNDER_FOR`], that steps a level back up:
+/// far longer than a step down takes, so a level taken for a hard load is
+/// not given back at the first calm stretch.
+const UNDER_FOR: Duration = Duration::from_secs(30);
+/// The room the use must leave under the target for a step back up.
+const STEP_UP_ROOM: u64 = 256 << 20;
+
+/// Whether the streamed texture detail steps by itself ([`auto_step`]):
+/// `LARP_VRAM_AUTO_DROP=1` or `0` says it for the run, whatever the card.
+/// With neither, it is on where the card's budget is under [`SHARE_UNDER`]
+/// (an 8 GB card's: the one whose excess the system moves to the PC's
+/// memory) and off where the card has room. Read at the first look, when the
+/// budget is first known, and said there once.
+fn auto_drop(f: Figures) -> bool {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_VRAM_AUTO_DROP").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let on = ASKED.unwrap_or_else(|| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER));
+    SAID.call_once(|| {
+        tracing::info!(
+            "card memory: the streamed textures {} step down by themselves while the use stays over the target and the \
+             PC's shared memory keeps growing ({}; a budget of {} MB)",
+            if on { "will" } else { "will not" },
+            match *ASKED {
+                Some(true) => "LARP_VRAM_AUTO_DROP=1",
+                Some(false) => "LARP_VRAM_AUTO_DROP=0",
+                None if f.budget < SHARE_UNDER => "the default under 10 GB",
+                None => "the default at or over 10 GB: on only under 10 GB",
+            },
+            f.budget >> 20,
+        );
+    });
+    on
+}
+
+/// One look's step of the streamed texture detail for the windows in `a`:
+/// `None` with no step, `Some(true)` for a level down, `Some(false)` for one
+/// back up. At most [`MOST_TEXTURE_DROP`] levels are taken, never below the
+/// title's coarsest band, and a level is given back only after the use has
+/// stayed [`STEP_UP_ROOM`] under the target for [`UNDER_FOR`].
+fn auto_step(a: &mut Auto, f: Figures, now: Instant) -> Option<bool> {
+    let target = f.target();
+    let steps = AUTO_STEPS.load(Relaxed);
+    if f.used > target {
+        a.under = None;
+        match a.over {
+            None => {
+                (a.over, a.over_shared) = (Some((now, 1)), f.shared);
+                None
+            }
+            Some((since, looks)) => {
+                a.over = Some((since, looks + 1));
+                let grew = f.shared.saturating_sub(a.over_shared);
+                if steps < u64::from(MOST_TEXTURE_DROP)
+                    && looks >= OVER_LOOKS
+                    && now.saturating_duration_since(since) >= OVER_FOR
+                    && grew >= SHARED_GROWTH
+                {
+                    a.over = None;
+                    return Some(true);
+                }
+                None
+            }
+        }
+    } else {
+        a.over = None;
+        if steps == 0 || f.used.saturating_add(STEP_UP_ROOM) > target {
+            a.under = None;
+            return None;
+        }
+        match a.under {
+            None => {
+                a.under = Some(now);
+                None
+            }
+            Some(since) if now.saturating_duration_since(since) >= UNDER_FOR => {
+                a.under = Some(now);
+                Some(false)
+            }
+            Some(_) => None,
+        }
+    }
+}
+
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
@@ -420,7 +607,7 @@ mod tests {
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
         assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
-        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
+        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB, shared: 0 };
         assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
         assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
         // A placement that fits under four fifths but eats the upscaler's room is refused.
@@ -439,7 +626,45 @@ mod tests {
 
     #[test]
     fn the_target_is_unchanged_by_the_upscaler_room() {
-        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
+        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0, shared: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 16);
+    }
+
+    #[test]
+    fn a_spill_over_the_target_steps_the_detail_down_and_room_steps_it_back_up() {
+        AUTO_STEPS.store(0, Relaxed);
+        let target = EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 16;
+        let mb = 1 << 20;
+        let over = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: target + 64 * mb, shared: 300 * mb };
+        let t0 = Instant::now();
+        // Full but not spilling: no step, however long the window runs.
+        let a = &mut Auto { ..AUTO };
+        assert_eq!(auto_step(a, over, t0), None);
+        for i in 1..=200u32 {
+            assert_eq!(auto_step(a, over, t0 + Duration::from_millis(20 * u64::from(i))), None);
+        }
+        // The shared memory growing over the same window: a level down.
+        let a = &mut Auto { ..AUTO };
+        assert_eq!(auto_step(a, over, t0), None);
+        let mut down = None;
+        for i in 1..=200u32 {
+            let f = Figures { shared: over.shared + u64::from(i) * mb, ..over };
+            let now = t0 + Duration::from_millis(20 * u64::from(i));
+            if let step @ Some(_) = auto_step(a, f, now) {
+                down = step;
+                break;
+            }
+        }
+        assert_eq!(down, Some(true), "2 s over the target with the shared memory growing");
+        AUTO_STEPS.store(1, Relaxed);
+        // A step up needs the room and the longer window.
+        let under = Figures { used: target - STEP_UP_ROOM - mb, ..over };
+        assert_eq!(auto_step(a, under, t0), None);
+        assert_eq!(auto_step(a, under, t0 + Duration::from_secs(29)), None);
+        assert_eq!(auto_step(a, under, t0 + Duration::from_secs(30)), Some(false));
+        // No level is taken past the title's coarsest band.
+        AUTO_STEPS.store(u64::from(MOST_TEXTURE_DROP), Relaxed);
+        assert_eq!(effective_drop(), MOST_TEXTURE_DROP);
+        AUTO_STEPS.store(0, Relaxed);
     }
 }
