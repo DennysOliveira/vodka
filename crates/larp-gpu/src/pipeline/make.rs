@@ -1362,29 +1362,62 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-/// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// How many pipeline workers may make speculative pipelines during active
+/// gameplay (`!bulk_building()`): [`in_world_default_cap`],
+/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS` (`=2` restores the
+/// old `(logical / 6).clamp(1, 3)` on 6C/12T). Pipelines a draw or
+/// dispatch asked for now are not held to it ([`in_world_requested_cap`],
+/// [`next`]).
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default_cap = in_world_default_cap(logical);
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.max(1))
-            .unwrap_or(default);
-        tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
+            .unwrap_or(default_cap);
+        tracing::info!(
+            in_world_cap = cap,
+            default_cap,
+            logical,
+            "host pipeline workers: in-world concurrency cap"
+        );
         cap
     })
 }
 
+/// The in-world cap for `logical` processors: a quarter of them, 2 to 8
+/// (6C/12T: 3, 8C/16T: 4, 14C/28T: 7, 16C/32T and over: 8). It was a
+/// sixth, 1 to 3 (2 on 6C/12T), which queued more in-world pipelines than
+/// it made: a 28-thread PC built 3 at a time on 27% CPU and its
+/// "Compiling pipelines" banner lingered for minutes (#168).
+fn in_world_default_cap(logical: usize) -> usize {
+    (logical / 4).clamp(2, 8)
+}
+
+/// The most workers that may make in-world pipelines a draw or dispatch
+/// asked for now (`REQUESTED`): every worker, unless
+/// `LARP_IN_WORLD_REQUESTED_WORKERS` names fewer (`3` is the old lane on
+/// 6C/12T, where the cap was 2). A requested pipeline is on a frame's
+/// critical path — a title thread waits for it, or a draw goes without it
+/// ([`ready`]) — so the workers make it ahead of the queued, while the
+/// speculative ones stay under [`in_world_worker_cap`].
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        let cap = std::env::var("LARP_IN_WORLD_REQUESTED_WORKERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        let every = cap == usize::MAX;
+        tracing::info!(
+            in_world_requested_cap = cap,
+            every_worker = every,
+            "host pipeline workers: in-world requested pipelines"
+        );
+        cap
     })
 }
 
@@ -1393,9 +1426,13 @@ fn next(worker: usize) -> Arc<Pending> {
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
     loop {
-        // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
-        // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
-        // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
+        // MiniXS #501: during gameplay (!bulk_building()), only `cap` workers
+        // make speculative pipelines (3 on 6C/12T), so their compiles leave
+        // the title its cores. A pipeline a draw or dispatch asks for now
+        // (`REQUESTED`, [`ready`]) is on the frame's critical path instead:
+        // up to `req_cap` workers take one, ahead of the queued
+        // ([`Queue::pop_requested`]), and a title thread that waits for one
+        // makes it itself ([`claim`]). Neither path waits on `cap`.
         let popped = if bulk_building() || worker < cap {
             queue.pop(worker)
         } else if worker < req_cap {
@@ -1886,6 +1923,21 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn in_world_cap_is_a_quarter_of_the_processors() {
+        // 2 to 8, and at least 2 even on few threads.
+        assert_eq!(in_world_default_cap(1), 2);
+        assert_eq!(in_world_default_cap(4), 2);
+        assert_eq!(in_world_default_cap(6), 2);
+        assert_eq!(in_world_default_cap(8), 2);
+        // 6C/12T (the target), 8C/16T, 14C/28T, 16C/32T and over.
+        assert_eq!(in_world_default_cap(12), 3);
+        assert_eq!(in_world_default_cap(16), 4);
+        assert_eq!(in_world_default_cap(28), 7);
+        assert_eq!(in_world_default_cap(32), 8);
+        assert_eq!(in_world_default_cap(64), 8);
+    }
 
     #[test]
     fn offline_compile_slots_follow_the_bulk_throttle() {
