@@ -1,3 +1,7 @@
+> **whisky-cl** (whisky compatibility layer) is a personal test fork of [VODKA](https://github.com/skuza-oss/vodka). All credit for the layer goes to **skuza** and VODKA's contributors.
+> This fork tries small performance changes behind on/off switches and measures them on one PC (Ryzen 5 7600, 16 GB RAM, RTX 5060 8 GB).
+> Changes that test well are offered back to VODKA as pull requests. For the real thing, use [VODKA](https://github.com/skuza-oss/vodka) and its [Fluxer community](https://fluxer.gg/KWtkSeP9).
+
 # VODKA
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
