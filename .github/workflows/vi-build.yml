@@ -1,0 +1,192 @@
+name: vi-build
+
+# Builds vodka.exe (the runtime layer) without the Tauri launcher, mirroring
+# the release build in scripts/build-release.ps1 so CI and players are
+# compiled with the same settings:
+#
+#   RUSTFLAGS=-C target-cpu=x86-64-v3
+#   CARGO_PROFILE_RELEASE_LTO=fat
+#   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+#   cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+#
+# (scripts/build-release.ps1:170-178). The `profile` input selects between:
+#
+#   release - exactly the settings above: fat LTO, one codegen unit. This is
+#             how published builds are compiled; the final LTO link over the
+#             whole workspace dominates the job.
+#   fast    - Cargo.toml's own [profile.release] (thin LTO, default codegen
+#             units). Same source and `-C target-cpu=x86-64-v3`, much faster;
+#             only code generation differs, which is enough for PR feedback.
+#
+# Pull requests default to `fast`; pushes to main/vi/** and manual runs default
+# to `release`. Tests are not run: scripts/ and README document no GPU-free
+# Windows test command, and build-release.ps1 only builds.
+#
+# dxc.exe comes from the Windows SDK that windows-latest already has, found in
+# the same order as the release script; nothing is downloaded and no secret is
+# used.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'vi/**'
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'release: fat LTO, as published (slow). fast: thin LTO.'
+        type: choice
+        options:
+          - release
+          - fast
+        default: release
+
+permissions:
+  contents: read
+
+# One run per ref: a new push to a PR cancels the previous build.
+concurrency:
+  group: vi-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: vodka.exe
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      RUSTFLAGS: '-C target-cpu=x86-64-v3'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # VODKA_BUILD_ID is derived from HEAD and its committer time, as
+          # build-release.ps1 does from the checkout commit.
+          fetch-depth: 0
+
+      - name: Choose build profile
+        id: profile
+        shell: pwsh
+        run: |
+          $event = '${{ github.event_name }}'
+          $requested = '${{ github.event.inputs.profile }}'
+          $profile = if ($event -eq 'pull_request') {
+              'fast'
+          } elseif ($requested) {
+              $requested
+          } else {
+              'release'
+          }
+          "value=$profile" >> $env:GITHUB_OUTPUT
+          "PROFILE=$profile" >> $env:GITHUB_ENV
+          Write-Host "profile=$profile (event $event)"
+
+      - name: Install the pinned Rust toolchain
+        shell: pwsh
+        run: |
+          # rust-toolchain.toml pins the channel; read it instead of duplicating
+          # the version here, then confirm the override actually took effect.
+          $toml = Get-Content -Raw -LiteralPath rust-toolchain.toml
+          $channel = [regex]::Match($toml, '(?m)^\s*channel\s*=\s*"([^"]+)"').Groups[1].Value
+          if (-not $channel) { throw 'rust-toolchain.toml has no channel.' }
+          rustup toolchain install $channel --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install $channel failed with exit code $LASTEXITCODE." }
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { throw 'rustup show active-toolchain failed.' }
+          rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { throw 'rustc failed to start.' }
+
+      - name: Locate the DirectX Shader Compiler
+        shell: pwsh
+        run: |
+          # Same lookup order as Find-Dxc in scripts/build-release.ps1 and
+          # apps/larp/build.rs: DXC, Windows Kits, Vulkan SDK, PATH. Setting
+          # DXC makes the build's shader step (apps/larp/build.rs) use this
+          # compiler rather than rediscovering one.
+          function Find-Dxc {
+              if ($env:DXC) {
+                  $command = Get-Command -Name $env:DXC -CommandType Application -ErrorAction SilentlyContinue |
+                      Select-Object -First 1
+                  if (-not $command) { throw "DXC points to '$env:DXC', which could not be found." }
+                  return $command.Source
+              }
+              $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+              foreach ($root in @($kits, 'C:\VulkanSDK')) {
+                  $relative = if ($root -eq $kits) { 'x64\dxc.exe' } else { 'Bin\dxc.exe' }
+                  $versions = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+                      Where-Object Name -Match '^\d+\.\d+(\.\d+){0,2}$' |
+                      Sort-Object { [version]$_.Name } -Descending
+                  foreach ($version in $versions) {
+                      $candidate = Join-Path $version.FullName $relative
+                      if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+                  }
+              }
+              $command = Get-Command -Name dxc.exe -CommandType Application -ErrorAction SilentlyContinue |
+                  Select-Object -First 1
+              if ($command) { return $command.Source }
+              throw 'DXC not found: install the Windows SDK (or DirectX Shader Compiler) or set DXC.'
+          }
+
+          $dxc = Find-Dxc
+          & $dxc --version
+          if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
+          "DXC=$dxc" >> $env:GITHUB_ENV
+          Write-Host "Using dxc at $dxc"
+
+      - name: Cache cargo and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          # fat and thin LTO have different fingerprints: keep their caches apart.
+          key: ${{ steps.profile.outputs.value }}
+
+      - name: Build vodka.exe
+        shell: pwsh
+        run: |
+          $commit = (git rev-parse HEAD).Trim()
+          if ($commit -notmatch '^[0-9a-f]{40}$') { throw 'Could not read the checkout commit.' }
+          $epoch = [long](git show -s '--format=%ct' HEAD)
+          $stamp = [DateTimeOffset]::FromUnixTimeSeconds($epoch).UtcDateTime.ToString(
+              'yyyyMMddHHmmss', [Globalization.CultureInfo]::InvariantCulture)
+          # Same shape as build-release.ps1's VODKA-BUILD-ID:<commit12>-<time>,
+          # but the committer time instead of the wall clock so rebuilding one
+          # commit produces the same binary and keeps the target cache warm.
+          $env:VODKA_BUILD_ID = "$($commit.Substring(0, 12))-$stamp"
+          "VODKA_BUILD_ID=$env:VODKA_BUILD_ID" >> $env:GITHUB_ENV
+
+          if ($env:PROFILE -eq 'release') {
+              $env:CARGO_PROFILE_RELEASE_LTO = 'fat'
+              $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+          }
+          # build-release.ps1 clears this so RUSTFLAGS is the only flag source.
+          Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+
+          cargo build --release --locked -p larp --target $env:TARGET
+
+      - name: Verify and hash vodka.exe
+        shell: pwsh
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/vodka.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "vodka.exe was not built at '$exe'." }
+
+          # The marker build.rs embeds; build-release.ps1 refuses a binary whose
+          # marker does not match the expected build, and so does this.
+          $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($exe))
+          $marker = "VODKA-BUILD-ID:$env:VODKA_BUILD_ID;"
+          if (-not $text.Contains($marker)) { throw "vodka.exe does not carry build ID '$($env:VODKA_BUILD_ID)'." }
+
+          $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  vodka.exe" | Set-Content -LiteralPath "$exe.sha256" -Encoding ascii
+          Write-Host "SHA256 $hash"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "### vodka.exe ($env:PROFILE) SHA-256: $hash"
+
+      - name: Upload vodka.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-exe-${{ github.sha }}
+          path: |
+            target/x86_64-pc-windows-msvc/release/vodka.exe
+            target/x86_64-pc-windows-msvc/release/vodka.exe.sha256
+          retention-days: 14
+          if-no-files-found: error
