@@ -1422,16 +1422,69 @@ fn next(worker: usize) -> Arc<Pending> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
+///
+/// `LARP_PIPELINE_RAM_CAP=1`: the default is also capped by the installed
+/// RAM ([`ram_worker_cap`]), at the tiers `larp-hle`'s DirectStorage
+/// workers are capped with. A compile worker's compiler holds 400 to 600 MB
+/// of its own while a storm runs, and the arenas of the nine a 16 GB PC
+/// starts are a large part of the private commit the load's peak leaves
+/// behind. An explicit `LARP_PIPELINE_WORKERS` is never capped by RAM.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let default = (logical * 3 / 4).clamp(2, 24);
+    let ram_cap = ram_cap_on().then(installed_ram_gib).flatten().map(ram_worker_cap);
     let workers = std::env::var("LARP_PIPELINE_WORKERS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|n| n.clamp(1, 24))
-        .unwrap_or(default);
+        .unwrap_or_else(|| {
+            let capped = ram_cap.map_or(default, |cap| default.min(cap));
+            if capped < default {
+                tracing::info!(
+                    workers = capped,
+                    uncapped = default,
+                    "host pipeline workers: capped by the installed RAM (LARP_PIPELINE_RAM_CAP)"
+                );
+            }
+            capped
+        });
     tracing::info!(workers, "host pipeline workers: started");
     workers
+}
+
+/// Whether `LARP_PIPELINE_RAM_CAP` asks for [`worker_count`]'s RAM cap
+/// (`1` or `on`; anything else, or nothing, leaves the count as it was).
+fn ram_cap_on() -> bool {
+    std::env::var("LARP_PIPELINE_RAM_CAP").is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// The installed physical RAM in GiB, as the system rounds it down (a
+/// 16 GiB PC reports 15); `None` where it cannot be asked, and then no cap.
+fn installed_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullTotalPhys >> 30)
+}
+
+/// The workers the installed RAM's tier allows, as the DirectStorage
+/// module's tiers: 4 at 16 GiB and under, 6 at 24, 12 at 32, 16 at 64, 24
+/// above. Four is still more than the in-world caps ([`in_world_worker_cap`]
+/// 2, [`in_world_requested_cap`] 3 on this class of PC).
+fn ram_worker_cap(ram_gib: u64) -> usize {
+    match ram_gib {
+        0..=16 => 4,
+        17..=24 => 6,
+        25..=32 => 12,
+        33..=64 => 16,
+        _ => 24,
+    }
 }
 
 /// Remaining Windows system commit headroom (`MEMORYSTATUSEX::ullAvailPageFile`).
@@ -1900,5 +1953,24 @@ mod tests {
         assert_eq!(effective_compile_slots(1, Some(0)), 1);
         assert_eq!(effective_compile_slots(0, None), 1);
         assert_eq!(effective_compile_slots(0, Some(0)), 1);
+    }
+
+    #[test]
+    fn ram_worker_cap_follows_the_installed_tiers() {
+        // 16 GB and under reports 15 GiB on Windows, and takes the smallest
+        // tier; the tiers are the DirectStorage module's.
+        assert_eq!(ram_worker_cap(8), 4);
+        assert_eq!(ram_worker_cap(15), 4);
+        assert_eq!(ram_worker_cap(16), 4);
+        assert_eq!(ram_worker_cap(17), 6);
+        assert_eq!(ram_worker_cap(23), 6);
+        assert_eq!(ram_worker_cap(24), 6);
+        assert_eq!(ram_worker_cap(31), 12);
+        assert_eq!(ram_worker_cap(32), 12);
+        assert_eq!(ram_worker_cap(63), 16);
+        assert_eq!(ram_worker_cap(64), 16);
+        assert_eq!(ram_worker_cap(65), 24);
+        // Never above what `worker_count` clamps the explicit setting to.
+        assert!(ram_worker_cap(u64::MAX) <= 24);
     }
 }
