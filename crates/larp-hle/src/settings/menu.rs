@@ -43,10 +43,18 @@ const WHEN_AT: u16 = 60;
 const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
+/// What the Controls page says a row that saves to `bindings.ini` does, shown
+/// for the camera row on the first page too.
+const CONTROL_EFFECT: &str = "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.";
+/// What the menu notes when a control row cannot be changed.
+const INACTIVE_NOTE: &str = "Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).";
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
 const CONTROLS_PAGE: usize = 2;
 const PAGE_COUNT: usize = 3;
+/// The page the menu opens on: its first row is the camera's auto-center, so
+/// that the option is where the menu is first seen (and on Controls too).
+const CAMERA_PAGE: usize = 0;
 
 const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
@@ -138,6 +146,25 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
 
 fn index(pick: Pick) -> usize {
     pick.map_or(0, |i| i + 1)
+}
+
+/// One row of a settings page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageRow {
+    /// `Vehicle auto-center`, the Controls page's camera option.
+    AutoCenter,
+    /// Choice `o` of the state's options.
+    Setting(usize),
+}
+
+/// The rows of settings page `page`: the camera's auto-center first on the page
+/// the menu opens on, then the options read from the title.
+fn page_rows(s: &State, page: usize) -> Vec<PageRow> {
+    let mut rows: Vec<PageRow> = on_page(s, page).into_iter().map(PageRow::Setting).collect();
+    if page == CAMERA_PAGE {
+        rows.insert(0, PageRow::AutoCenter);
+    }
+    rows
 }
 
 fn pick(index: usize) -> Pick {
@@ -487,7 +514,7 @@ fn act_on_controls(s: &mut State, act: u32) {
         s.menu.page = (s.menu.page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         if !mnk::enabled() {
-            s.menu.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".to_owned());
+            s.menu.note = Some(INACTIVE_NOTE.to_owned());
             return;
         }
         match row {
@@ -527,11 +554,26 @@ fn act_on(s: &mut State, act: u32) {
         act_on_controls(s, act);
         return;
     }
-    let list = on_page(s, page);
+    let list = page_rows(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
-    let Some(&o) = list.get(at) else { return };
+    let Some(&row) = list.get(at) else { return };
     s.menu.note = None;
     if let Some(e) = s.menu.edit {
+        if row == PageRow::AutoCenter {
+            let n = control_choice_count(ControlRow::VehicleAutoCenter);
+            if act & (UP | LEFT) != 0 {
+                s.menu.edit = Some((e + n - 1) % n);
+            } else if act & (DOWN | RIGHT) != 0 {
+                s.menu.edit = Some((e + 1) % n);
+            } else if act & CONFIRM != 0 {
+                s.menu.edit = None;
+                apply_control_choice(s, ControlRow::VehicleAutoCenter, e);
+            } else if act & BACK != 0 {
+                s.menu.edit = None;
+            }
+            return;
+        }
+        let PageRow::Setting(o) = row else { return };
         let def = s.opts[o].def;
         let n = def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
@@ -557,6 +599,14 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
+        let PageRow::Setting(o) = row else {
+            if !mnk::enabled() {
+                s.menu.note = Some(INACTIVE_NOTE.to_owned());
+            } else {
+                s.menu.edit = Some(control_current_idx(ControlRow::VehicleAutoCenter));
+            }
+            return;
+        };
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
                 s.menu.note = Some(format!(
@@ -744,6 +794,26 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
     }
 }
 
+/// The tone of a control row's "when" column.
+fn control_when_tone(when: &str) -> Tone {
+    match when {
+        "next start" => Tone::Later,
+        "rebind" => Tone::Dim,
+        _ => Tone::Now,
+    }
+}
+
+/// Where `bindings.ini` is, or that Mouse & Keyboard is inactive.
+fn bindings_file() -> String {
+    match mnk::bindings_path() {
+        Some(p) => format!("File: {}", p.display()),
+        None => {
+            "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini)."
+                .to_owned()
+        }
+    }
+}
+
 fn show_controls(s: &State) {
     let list = control_rows();
     let at = s.menu.cursor[CONTROLS_PAGE].min(list.len().saturating_sub(1));
@@ -767,11 +837,7 @@ fn show_controls(s: &State) {
         let selected = top + slot == at;
         let (label, value, when, _) = control_row_view(item);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let when_tone = match when {
-            "next start" => Tone::Later,
-            "rebind" => Tone::Dim,
-            _ => Tone::Now,
-        };
+        let when_tone = control_when_tone(when);
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         if selected && s.menu.rebind.is_some() {
             spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
@@ -799,7 +865,7 @@ fn show_controls(s: &State) {
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
     } else {
-        "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
+        CONTROL_EFFECT.to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
     effect.resize(EFFECT_ROWS, String::new());
@@ -810,10 +876,7 @@ fn show_controls(s: &State) {
         ));
     }
 
-    let status = s.menu.note.clone().unwrap_or_else(|| match mnk::bindings_path() {
-        Some(p) => format!("File: {}", p.display()),
-        None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
-    });
+    let status = s.menu.note.clone().unwrap_or_else(bindings_file);
     let max_status = (COLUMNS - 2) as usize;
     let status = if status.chars().count() > max_status {
         let tail: String = status
@@ -841,6 +904,32 @@ fn show_controls(s: &State) {
     overlay::show(Panel { columns: COLUMNS, rows });
 }
 
+/// The effect line, its tone and the state line of settings option `o`.
+fn option_effect(s: &State, o: usize) -> (String, Tone, String) {
+    let o = &s.opts[o];
+    match (&o.env, o.def.env) {
+        (Some((text, _)), Some(var)) => (
+            format!("Fixed by {var}={text} in the environment; the file's value is not used."),
+            Tone::Fixed,
+            String::new(),
+        ),
+        _ => {
+            let when = o.when(s.live);
+            let tone = if matches!(when, When::Now | When::Reset) {
+                Tone::Now
+            } else {
+                Tone::Later
+            };
+            let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
+                format!("This run: {}.", o.text(o.running))
+            } else {
+                super::ours_status(o.def.target)
+            };
+            (file::when(when), tone, running)
+        }
+    }
+}
+
 /// The panel for the menu as it stands, shown from the next present.
 fn show(s: &State) {
     let page = s.menu.page;
@@ -848,14 +937,19 @@ fn show(s: &State) {
         show_controls(s);
         return;
     }
-    let list = on_page(s, page);
+    let list = page_rows(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
+    let camera = ControlRow::VehicleAutoCenter;
     let mut rows = Vec::new();
     rows.push(title_bar(page));
-    let about_page = match PAGES[page] {
-        Page::Picture => "Read in the title's code.",
-        Page::Untested => "Read by the title; their effect on this host is not known.",
+    let about_page = if page == CAMERA_PAGE {
+        "Camera first, then settings read in the title's code."
+    } else {
+        match PAGES[page] {
+            Page::Picture => "Read in the title's code.",
+            Page::Untested => "Read by the title; their effect on this host is not known.",
+        }
     };
     rows.push(row(
         Band::Plain,
@@ -866,13 +960,36 @@ fn show(s: &State) {
     ));
     rows.push(rule());
     for slot in 0..VISIBLE {
-        let Some(&o) = list.get(top + slot) else {
+        let Some(&item) = list.get(top + slot) else {
             rows.push(row(Band::Plain, Vec::new()));
             continue;
         };
-        let opt = &s.opts[o];
         let selected = top + slot == at;
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        if item == PageRow::AutoCenter {
+            let (label, value, when, _) = control_row_view(camera);
+            let mut spans = vec![span(LABEL_AT, label, label_tone)];
+            match s.menu.edit.filter(|_| selected) {
+                Some(e) => spans.push(span(
+                    VALUE_AT,
+                    format!("< {} >", control_choice_text(camera, e)),
+                    Tone::Value,
+                )),
+                None => spans.push(span(VALUE_AT, value, Tone::Value)),
+            }
+            spans.push(span(WHEN_AT, when, control_when_tone(when)));
+            rows.push(row(
+                if selected {
+                    Band::Selected
+                } else {
+                    Band::Plain
+                },
+                spans,
+            ));
+            continue;
+        }
+        let PageRow::Setting(o) = item else { continue };
+        let opt = &s.opts[o];
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
@@ -904,34 +1021,23 @@ fn show(s: &State) {
         ));
     }
     rows.push(rule());
-    let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let mut about = match list.get(at) {
+        Some(PageRow::AutoCenter) => wrap(control_row_view(camera).3, (COLUMNS - 2) as usize),
+        Some(&PageRow::Setting(o)) => wrap(s.opts[o].def.about, (COLUMNS - 2) as usize),
+        None => Vec::new(),
+    };
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
-    let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
-                Tone::Fixed,
-                String::new(),
-            ),
-            _ => {
-                let when = o.when(s.live);
-                let tone = if matches!(when, When::Now | When::Reset) {
-                    Tone::Now
-                } else {
-                    Tone::Later
-                };
-                let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
-                    format!("This run: {}.", o.text(o.running))
-                } else {
-                    super::ours_status(o.def.target)
-                };
-                (file::when(when), tone, running)
-            }
-        },
+    let (effect, effect_tone, state_line) = match list.get(at) {
+        Some(PageRow::AutoCenter) => (
+            // The Controls page's line for this row, word for word.
+            CONTROL_EFFECT.to_owned(),
+            Tone::Now,
+            bindings_file(),
+        ),
+        Some(&PageRow::Setting(o)) => option_effect(s, o),
         None => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
@@ -941,7 +1047,9 @@ fn show(s: &State) {
     }
     let line = s.menu.note.clone().unwrap_or(state_line);
     rows.push(row(Band::Plain, vec![span(1, line, Tone::Later)]));
-    if s.manager.is_none() && selected.is_some_and(|o| o.def.target.in_block()) {
+    if s.manager.is_none()
+        && matches!(list.get(at), Some(PageRow::Setting(o)) if s.opts[*o].def.target.in_block())
+    {
         let last = rows.len() - 1;
         rows[last] = row(
             Band::Plain,
@@ -969,6 +1077,8 @@ fn show(s: &State) {
 mod tests {
     use super::*;
 
+    use crate::settings::Opt;
+
     /// The screen effects' help texts carry their warnings: each is shown whole in the
     /// panel's rows for it, and each label fits before the value's column.
     #[test]
@@ -979,6 +1089,58 @@ mod tests {
             assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
             assert!(def.about.starts_with("Experimental"), "{key}");
             assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
+        }
+    }
+
+    /// The page the menu opens on shows `Vehicle auto-center` as its first row,
+    /// so it is found without tabbing to Controls (which keeps its own row of
+    /// the same option).
+    #[test]
+    fn the_first_page_starts_with_the_vehicle_auto_center() {
+        let opts: Vec<Opt> = larp_game::settings::SETTINGS
+            .iter()
+            .filter(|s| !s.at_launch())
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let s = State {
+            path: std::env::temp_dir().join("larp-menu-first-page.ini"),
+            file: file::File::parse(""),
+            opts,
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        let rows = page_rows(&s, CAMERA_PAGE);
+        assert_eq!(rows.first(), Some(&PageRow::AutoCenter), "{rows:?}");
+        let Some(&PageRow::Setting(first)) = rows.get(1) else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(s.opts[first].def.page, PAGES[CAMERA_PAGE], "{rows:?}");
+        assert_eq!(rows.len(), on_page(&s, CAMERA_PAGE).len() + 1, "{rows:?}");
+
+        // The same row and the same three values as the Controls page's.
+        let row = ControlRow::VehicleAutoCenter;
+        let on_controls = |r: &ControlRow| matches!(r, ControlRow::VehicleAutoCenter);
+        assert!(control_rows().iter().any(on_controls));
+        assert_eq!(control_choice_count(row), 3);
+        assert_eq!(control_choice_text(row, 0), "off");
+        assert_eq!(control_choice_text(row, 1), "auto (1.5s)");
+        assert_eq!(control_choice_text(row, 2), "on");
+
+        // No other settings page gained the row.
+        for page in CAMERA_PAGE + 1..CONTROLS_PAGE {
+            let rows = page_rows(&s, page);
+            assert!(!rows.contains(&PageRow::AutoCenter), "page {page}");
+            assert_eq!(rows.len(), on_page(&s, page).len(), "page {page}");
         }
     }
 }
