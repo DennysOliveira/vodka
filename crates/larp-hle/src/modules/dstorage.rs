@@ -375,6 +375,8 @@ type QueueRef = *const Instance<Queue>;
 /// Every queue's requests, run by a pool of workers.
 struct Scheduler {
     lanes: Mutex<Lanes>,
+    /// Workers' priority policy ([`priority_mode`]), read once.
+    priority: PriorityMode,
     /// Requests to start, or staging space freed.
     work: Condvar,
     /// A request finished (for full queues and `close`).
@@ -389,6 +391,44 @@ const STAGING: u64 = 32 << 20;
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
+
+/// Decompression workers' priority (`LARP_DSTORAGE_PRIORITY`).
+///
+/// v0.5.1 pinned every worker to `THREAD_PRIORITY_BELOW_NORMAL` so asset
+/// bursts never preempt the title's audio, render and submit threads, and
+/// 6-thread-class hosts then stalled ~400 ms in world streaming (upstream
+/// #185): the decode that unblocks the frame ran slower than the frame's
+/// consumer. [`Auto`](PriorityMode::Auto) raises the workers only while they
+/// are behind, never above `NORMAL`, so those threads stay ahead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PriorityMode {
+    /// Every worker at `THREAD_PRIORITY_BELOW_NORMAL`: exact v0.5.2 behaviour.
+    Below,
+    /// Every worker at `THREAD_PRIORITY_NORMAL`.
+    Normal,
+    /// `THREAD_PRIORITY_NORMAL` while a streaming backlog is served,
+    /// `THREAD_PRIORITY_BELOW_NORMAL` once it drains.
+    Auto,
+}
+
+/// The worker priority from `LARP_DSTORAGE_PRIORITY`: `below` (exactly the
+/// v0.5.2 behaviour), `normal`, or `auto` (default: `normal` only while
+/// streaming has a backlog to clear, `below` when it does not).
+fn priority_mode() -> PriorityMode {
+    static MODE: OnceLock<PriorityMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_DSTORAGE_PRIORITY").as_deref().map(str::trim) {
+            Ok(verb) if verb.eq_ignore_ascii_case("below") => PriorityMode::Below,
+            Ok(verb) if verb.eq_ignore_ascii_case("normal") => PriorityMode::Normal,
+            _ => PriorityMode::Auto,
+        };
+        tracing::info!(
+            priority = ?mode,
+            "dstorage: worker priority (LARP_DSTORAGE_PRIORITY=below|normal|auto, default auto)"
+        );
+        mode
+    })
+}
 
 #[derive(Clone, Copy)]
 struct BlockedWinner {
@@ -407,6 +447,14 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// The last `start` found queued reads it could not start for lack of
+    /// staging space: decoding, not the title, is the streaming bottleneck.
+    refused: bool,
+    /// The streaming-backlog phase: workers run at `THREAD_PRIORITY_NORMAL`
+    /// while set ([`PriorityMode::Auto`]).
+    boosted: bool,
+    /// Workers started, the backlog depth that raises the phase.
+    workers: usize,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -483,8 +531,10 @@ fn total_ram_gib() -> Option<u64> {
 /// `GlobalMemoryStatusEx` rounds `ullTotalPhys >> 30` down, so 16/24/32/64 GiB
 /// hosts typically report 15/23/31/63 GiB) prevents thread/allocator pressure
 /// on high-core-count, 16–32 GiB PCs while workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM (`clamp(1, 64)`).
+/// `THREAD_PRIORITY_BELOW_NORMAL` (at `THREAD_PRIORITY_NORMAL` while a
+/// streaming backlog is served, `LARP_DSTORAGE_PRIORITY`). Explicit
+/// `LARP_DSTORAGE_WORKERS` / `DARNER_DSTORAGE_WORKERS` stays uncapped by RAM
+/// (`clamp(1, 64)`).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -515,11 +565,15 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
+                    refused: false,
+                    boosted: false,
+                    workers: 0,
                     blocked: None,
                     clock: [0; 4],
                     now: 0,
                     lane_now: [0; 4],
                 }),
+                priority: priority_mode(),
                 work: Condvar::new(),
                 finished: Condvar::new(),
             })
@@ -535,6 +589,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                 || dstorage_workers_for(total_ram_gib(), parallelism),
                 |n| n.clamp(1, 64),
             );
+        // A backlog is more queued reads than workers to run them.
+        scheduler.lock().workers = workers;
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -575,21 +631,45 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// Keeps the current thread at `THREAD_PRIORITY_NORMAL` while `boost` is set
+/// and `THREAD_PRIORITY_BELOW_NORMAL` otherwise, skipping the syscall when
+/// `current` already says so (a worker decides once per read). Never above
+/// `NORMAL`: the title's audio and render threads stay ahead of decoding.
+fn sync_priority(boost: bool, current: &mut Option<bool>) {
+    if *current == Some(boost) {
+        return;
+    }
+    *current = Some(boost);
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep streaming
-    // decompression at BELOW_NORMAL so asset bursts never preempt audio,
-    // render, or GPU submission threads.
+    // SAFETY: pseudo-handle for the calling thread.
     unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            THREAD_PRIORITY_NORMAL,
+        };
+        SetThreadPriority(
+            GetCurrentThread(),
+            if boost { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL },
         );
     }
+}
+
+/// A worker: runs the next read of the most deserving queue.
+fn work(scheduler: &'static Scheduler) {
+    let mode = scheduler.priority;
+    // A fixed mode sets its priority once here and never touches the thread
+    // again; `auto` starts at BELOW_NORMAL and follows the backlog phase.
+    let mut priority = None;
+    sync_priority(mode == PriorityMode::Normal, &mut priority);
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let job = lanes.start();
+        if mode == PriorityMode::Auto {
+            // Decided with the scheduler lock held: no wakeup is missed
+            // between the phase and the wait below.
+            sync_priority(lanes.update_boost(), &mut priority);
+        }
+        let Some(mut job) = job else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -633,6 +713,7 @@ impl Lanes {
     /// until in-flight staging drains enough for the blocked winner (or
     /// `staged == 0` for oversized requests).
     fn start(&mut self) -> Option<Job> {
+        self.refused = false;
         if let Some(blocked) = self.blocked {
             let still_front = self
                 .lanes
@@ -677,6 +758,7 @@ impl Lanes {
             }
             if bypasses >= MAX_HOL_BYPASS {
                 self.starved = true;
+                self.refused = true;
                 stats::refused();
                 return None;
             }
@@ -691,6 +773,7 @@ impl Lanes {
                 .map(|(_, id)| id)
             else {
                 self.starved = true;
+                self.refused = true;
                 stats::refused();
                 return None;
             };
@@ -718,6 +801,22 @@ impl Lanes {
             staging,
             queued,
         })
+    }
+
+    /// The streaming-backlog phase after a `start`, for workers under
+    /// [`PriorityMode::Auto`]: it rises when `start` was refused staging (the
+    /// decoders, not the title, are the bottleneck) or when more reads are
+    /// queued than there are workers, and falls only once nothing is queued
+    /// and nothing is staged. The two thresholds differ, so a burst is served
+    /// boosted from end to end and the threads do not flap per request.
+    fn update_boost(&mut self) -> bool {
+        let queued: usize = self.lanes.values().map(|l| l.reads.len()).sum();
+        self.boosted = if self.boosted {
+            queued > 0 || self.staged > 0
+        } else {
+            self.refused || queued >= self.workers.max(1)
+        };
+        self.boosted
     }
 
     fn release_staging(&mut self, job: &mut Job) {
@@ -1508,6 +1607,9 @@ mod queue_tests {
             staged: 0,
             staging,
             starved: false,
+            refused: false,
+            boosted: false,
+            workers: 0,
             blocked: None,
             clock: [0; 4],
             now: 0,
@@ -1538,6 +1640,66 @@ mod queue_tests {
             .unsubmitted
             .push(Command::Read(test_req(source_size, ZLIB), None));
         lanes.submit(id);
+    }
+
+    /// Runs one queued read to completion, as a worker would.
+    fn run_one(lanes: &mut Lanes) {
+        let mut job = lanes.start().expect("a queued read starts");
+        lanes.release_staging(&mut job);
+        lanes.finish(&job, Ok(()));
+    }
+
+    #[test]
+    fn priority_boosts_while_streaming_has_a_backlog_and_drops_when_it_drains() {
+        let mut lanes = test_lanes(16 << 20);
+        lanes.workers = 2;
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        assert!(!lanes.update_boost(), "an idle scheduler stays below normal");
+
+        // One queued read on a two-worker pool is not a backlog.
+        push_read(&mut lanes, 1, 1 << 20);
+        assert!(!lanes.update_boost());
+
+        // More queued reads than workers: every decoder is busy and a queue
+        // is forming, so the burst is served at normal priority.
+        for _ in 0..3 {
+            push_read(&mut lanes, 1, 1 << 20);
+        }
+        assert!(lanes.update_boost());
+
+        // One read left is not a backlog, but the phase holds until the queue
+        // and the staging it produced are both empty: no flapping.
+        for _ in 0..3 {
+            run_one(&mut lanes);
+        }
+        assert_eq!(lanes.lanes[&1].reads.len(), 1);
+        assert!(lanes.update_boost(), "a burst keeps normal priority until it drains");
+
+        run_one(&mut lanes);
+        assert!(!lanes.update_boost(), "drained: back below normal");
+    }
+
+    #[test]
+    fn priority_boosts_when_staging_starves_the_decoders() {
+        // 8 workers: one queued read is far below the backlog threshold, so
+        // only the staging refusal can raise the phase.
+        let mut lanes = test_lanes(4 << 20);
+        lanes.workers = 8;
+        lanes.lanes.insert(1, Lane::new(0, 8));
+
+        push_read(&mut lanes, 1, 4 << 20);
+        let mut in_flight = lanes.start().expect("first 4 MiB read starts");
+        assert!(!lanes.update_boost(), "one read in flight is not a backlog");
+
+        push_read(&mut lanes, 1, 4 << 20);
+        assert!(lanes.start().is_none(), "staging is full");
+        assert!(lanes.update_boost(), "a refused start is a backlog");
+
+        lanes.release_staging(&mut in_flight);
+        lanes.finish(&in_flight, Ok(()));
+        assert!(lanes.update_boost(), "the waiting read keeps the phase raised");
+        run_one(&mut lanes);
+        assert!(!lanes.update_boost(), "drained: back below normal");
     }
 
     #[test]

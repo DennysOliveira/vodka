@@ -1362,29 +1362,62 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-/// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// How many pipeline workers may make speculative pipelines during active
+/// gameplay (`!bulk_building()`): [`in_world_default_cap`],
+/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS` (`=2` restores the
+/// old `(logical / 6).clamp(1, 3)` on 6C/12T). Pipelines a draw or
+/// dispatch asked for now are not held to it ([`in_world_requested_cap`],
+/// [`next`]).
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let default_cap = in_world_default_cap(logical);
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.max(1))
-            .unwrap_or(default);
-        tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
+            .unwrap_or(default_cap);
+        tracing::info!(
+            in_world_cap = cap,
+            default_cap,
+            logical,
+            "host pipeline workers: in-world concurrency cap"
+        );
         cap
     })
 }
 
+/// The in-world cap for `logical` processors: a quarter of them, 2 to 8
+/// (6C/12T: 3, 8C/16T: 4, 14C/28T: 7, 16C/32T and over: 8). It was a
+/// sixth, 1 to 3 (2 on 6C/12T), which queued more in-world pipelines than
+/// it made: a 28-thread PC built 3 at a time on 27% CPU and its
+/// "Compiling pipelines" banner lingered for minutes (#168).
+fn in_world_default_cap(logical: usize) -> usize {
+    (logical / 4).clamp(2, 8)
+}
+
+/// The most workers that may make in-world pipelines a draw or dispatch
+/// asked for now (`REQUESTED`): every worker, unless
+/// `LARP_IN_WORLD_REQUESTED_WORKERS` names fewer (`3` is the old lane on
+/// 6C/12T, where the cap was 2). A requested pipeline is on a frame's
+/// critical path — a title thread waits for it, or a draw goes without it
+/// ([`ready`]) — so the workers make it ahead of the queued, while the
+/// speculative ones stay under [`in_world_worker_cap`].
 fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        let cap = std::env::var("LARP_IN_WORLD_REQUESTED_WORKERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        let every = cap == usize::MAX;
+        tracing::info!(
+            in_world_requested_cap = cap,
+            every_worker = every,
+            "host pipeline workers: in-world requested pipelines"
+        );
+        cap
     })
 }
 
@@ -1393,9 +1426,13 @@ fn next(worker: usize) -> Arc<Pending> {
     let cap = in_world_worker_cap();
     let req_cap = in_world_requested_cap();
     loop {
-        // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
-        // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
-        // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
+        // MiniXS #501: during gameplay (!bulk_building()), only `cap` workers
+        // make speculative pipelines (3 on 6C/12T), so their compiles leave
+        // the title its cores. A pipeline a draw or dispatch asks for now
+        // (`REQUESTED`, [`ready`]) is on the frame's critical path instead:
+        // up to `req_cap` workers take one, ahead of the queued
+        // ([`Queue::pop_requested`]), and a title thread that waits for one
+        // makes it itself ([`claim`]). Neither path waits on `cap`.
         let popped = if bulk_building() || worker < cap {
             queue.pop(worker)
         } else if worker < req_cap {
@@ -1422,16 +1459,69 @@ fn next(worker: usize) -> Arc<Pending> {
 /// translation on the same threads, 2.06 times): 8 / 1.24 = 6.5 and
 /// 24 / 2.06 = 11.7 compiles' worth at once. Offline, 32 threads made the
 /// 83,579 listed pipelines anew in 253 s.
+///
+/// `LARP_PIPELINE_RAM_CAP=1`: the default is also capped by the installed
+/// RAM ([`ram_worker_cap`]), at the tiers `larp-hle`'s DirectStorage
+/// workers are capped with. A compile worker's compiler holds 400 to 600 MB
+/// of its own while a storm runs, and the arenas of the nine a 16 GB PC
+/// starts are a large part of the private commit the load's peak leaves
+/// behind. An explicit `LARP_PIPELINE_WORKERS` is never capped by RAM.
 fn worker_count() -> usize {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let default = (logical * 3 / 4).clamp(2, 24);
+    let ram_cap = ram_cap_on().then(installed_ram_gib).flatten().map(ram_worker_cap);
     let workers = std::env::var("LARP_PIPELINE_WORKERS")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|n| n.clamp(1, 24))
-        .unwrap_or(default);
+        .unwrap_or_else(|| {
+            let capped = ram_cap.map_or(default, |cap| default.min(cap));
+            if capped < default {
+                tracing::info!(
+                    workers = capped,
+                    uncapped = default,
+                    "host pipeline workers: capped by the installed RAM (LARP_PIPELINE_RAM_CAP)"
+                );
+            }
+            capped
+        });
     tracing::info!(workers, "host pipeline workers: started");
     workers
+}
+
+/// Whether `LARP_PIPELINE_RAM_CAP` asks for [`worker_count`]'s RAM cap
+/// (`1` or `on`; anything else, or nothing, leaves the count as it was).
+fn ram_cap_on() -> bool {
+    std::env::var("LARP_PIPELINE_RAM_CAP").is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("on")
+    })
+}
+
+/// The installed physical RAM in GiB, as the system rounds it down (a
+/// 16 GiB PC reports 15); `None` where it cannot be asked, and then no cap.
+fn installed_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullTotalPhys >> 30)
+}
+
+/// The workers the installed RAM's tier allows, as the DirectStorage
+/// module's tiers: 4 at 16 GiB and under, 6 at 24, 12 at 32, 16 at 64, 24
+/// above. Four is still more than the in-world caps ([`in_world_worker_cap`]
+/// 2, [`in_world_requested_cap`] 3 on this class of PC).
+fn ram_worker_cap(ram_gib: u64) -> usize {
+    match ram_gib {
+        0..=16 => 4,
+        17..=24 => 6,
+        25..=32 => 12,
+        33..=64 => 16,
+        _ => 24,
+    }
 }
 
 /// Remaining Windows system commit headroom (`MEMORYSTATUSEX::ullAvailPageFile`).
@@ -1888,6 +1978,21 @@ mod tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
+    fn in_world_cap_is_a_quarter_of_the_processors() {
+        // 2 to 8, and at least 2 even on few threads.
+        assert_eq!(in_world_default_cap(1), 2);
+        assert_eq!(in_world_default_cap(4), 2);
+        assert_eq!(in_world_default_cap(6), 2);
+        assert_eq!(in_world_default_cap(8), 2);
+        // 6C/12T (the target), 8C/16T, 14C/28T, 16C/32T and over.
+        assert_eq!(in_world_default_cap(12), 3);
+        assert_eq!(in_world_default_cap(16), 4);
+        assert_eq!(in_world_default_cap(28), 7);
+        assert_eq!(in_world_default_cap(32), 8);
+        assert_eq!(in_world_default_cap(64), 8);
+    }
+
+    #[test]
     fn offline_compile_slots_follow_the_bulk_throttle() {
         // Not known, or at the throttle's line and over: every thread.
         assert_eq!(effective_compile_slots(24, None), 24);
@@ -1900,5 +2005,24 @@ mod tests {
         assert_eq!(effective_compile_slots(1, Some(0)), 1);
         assert_eq!(effective_compile_slots(0, None), 1);
         assert_eq!(effective_compile_slots(0, Some(0)), 1);
+    }
+
+    #[test]
+    fn ram_worker_cap_follows_the_installed_tiers() {
+        // 16 GB and under reports 15 GiB on Windows, and takes the smallest
+        // tier; the tiers are the DirectStorage module's.
+        assert_eq!(ram_worker_cap(8), 4);
+        assert_eq!(ram_worker_cap(15), 4);
+        assert_eq!(ram_worker_cap(16), 4);
+        assert_eq!(ram_worker_cap(17), 6);
+        assert_eq!(ram_worker_cap(23), 6);
+        assert_eq!(ram_worker_cap(24), 6);
+        assert_eq!(ram_worker_cap(31), 12);
+        assert_eq!(ram_worker_cap(32), 12);
+        assert_eq!(ram_worker_cap(63), 16);
+        assert_eq!(ram_worker_cap(64), 16);
+        assert_eq!(ram_worker_cap(65), 24);
+        // Never above what `worker_count` clamps the explicit setting to.
+        assert!(ram_worker_cap(u64::MAX) <= 24);
     }
 }

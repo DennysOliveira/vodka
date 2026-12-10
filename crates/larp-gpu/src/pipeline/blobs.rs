@@ -25,9 +25,11 @@
 //!   insert or a removal and never over a disk call, and the count of
 //!   bytes queued ([`ByteGate`]), which a pipeline worker waits on, before
 //!   it takes the map, while the queue is full (at most 256 MiB, or an
-//!   eighth of the commit headroom); a title thread does not wait, and its
-//!   blob is then not kept. What the queue holds
-//!   when the process is killed is lost and compiled again by the next run.
+//!   eighth of the commit headroom). A title thread does not wait: its blob
+//!   goes above that cap by up to [`TITLE_OVERFLOW`] instead of not being
+//!   kept ([`title_overflow`]), and only past that is it not kept. What the
+//!   queue holds when the process is killed is lost and compiled again by
+//!   the next run.
 //! - The host refuses a blob of another adapter, driver or vkd3d-proton
 //!   build (`D3D12_ERROR_ADAPTER_NOT_FOUND`, `D3D12_ERROR_DRIVER_VERSION_MISMATCH`,
 //!   also for a blob it finds damaged) or of another description
@@ -555,9 +557,11 @@ struct Counts {
     queue_peak: AtomicU64,
     /// The most bytes queued at once ([`QUEUED_BYTES`]); blobs not kept
     /// for want of room; the workers' waits for room (of a millisecond or
-    /// more).
+    /// more); and the title threads' blobs kept above the queue's cap
+    /// ([`TITLE_OVERFLOW`]).
     queue_bytes_peak: AtomicU64,
     no_room: AtomicU64,
+    above_cap: AtomicU64,
     room_wait: Timed,
     write: Timed,
     get_blob: Timed,
@@ -581,6 +585,7 @@ static COUNTS: Counts = Counts {
     queue_peak: AtomicU64::new(0),
     queue_bytes_peak: AtomicU64::new(0),
     no_room: AtomicU64::new(0),
+    above_cap: AtomicU64::new(0),
     room_wait: Timed::new(),
     write: Timed::new(),
     get_blob: Timed::new(),
@@ -604,7 +609,8 @@ static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 /// if there is one, else (or if the host refuses it) by `create(None)`,
 /// its blob then queued for the writer. Returned once made; queuing waits
 /// only on a pipeline worker while the writers' queue is full ([`queue`]),
-/// at most [`ROOM_PATIENCE`], and never on a title thread.
+/// at most [`ROOM_PATIENCE`], and never on a title thread (its blob is kept
+/// above the queue's cap by up to [`TITLE_OVERFLOW`] instead).
 pub(crate) fn pipeline(
     name: &str,
     kind: &str,
@@ -731,26 +737,41 @@ struct ByteGate {
     room: Condvar,
 }
 
+/// Where a blob's bytes were counted in ([`ByteGate::acquire`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Room {
+    /// Under the queue's cap.
+    Cap,
+    /// Above it, by a title thread's blob kept instead of dropped
+    /// ([`TITLE_OVERFLOW`], [`queue`]).
+    AboveCap,
+}
+
 impl ByteGate {
     const fn new() -> ByteGate {
         ByteGate { bytes: Mutex::new(0), room: Condvar::new() }
     }
 
-    /// Counts `len` bytes in once they fit under `cap`, waiting up to
-    /// `patience` for the writers to make room: whether they were. A blob
-    /// larger than `cap` goes when nothing else is queued, so no blob waits
-    /// for room that can never be.
-    fn acquire(&self, len: u64, cap: u64, patience: Duration) -> bool {
+    /// Counts `len` bytes in once they fit under `cap` and, for a title
+    /// thread's blob, under `cap + above` ([`TITLE_OVERFLOW`]), waiting up
+    /// to `patience` for the writers to make room: where they went, or
+    /// `None` if they fit within neither in that time. A blob larger than
+    /// `cap` goes when nothing else is queued, so no blob waits for room
+    /// that can never be.
+    fn acquire(&self, len: u64, cap: u64, above: u64, patience: Duration) -> Option<Room> {
+        let ceiling = cap.saturating_add(above);
         let deadline = Instant::now() + patience;
         let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if *bytes == 0 || bytes.saturating_add(len) <= cap {
-                *bytes += len;
-                return true;
+            let queued = *bytes;
+            let fits = queued.saturating_add(len);
+            if queued == 0 || fits <= ceiling {
+                *bytes = fits;
+                return Some(if queued == 0 || fits <= cap { Room::Cap } else { Room::AboveCap });
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return false;
+                return None;
             }
             bytes = self.room.wait_timeout(bytes, left).unwrap_or_else(|e| e.into_inner()).0;
         }
@@ -783,6 +804,32 @@ const QUEUE_FLOOR: u64 = 16 << 20;
 /// blob and released (`super::make`), at its first draw.
 const ROOM_PATIENCE: Duration = Duration::from_secs(5);
 
+/// How far above [`queue_cap`] a title thread's blob may go instead of not
+/// being kept ([`title_overflow`]): bounded, so the queue's commit growth
+/// stays bounded (issue #129). A title thread's make is a draw or dispatch
+/// waiting for it, or a pipeline made only for its blob that this run makes
+/// again at its first draw; either way its blob is not worth dropping at
+/// the cap, where a worker's (which can wait) is.
+const TITLE_OVERFLOW: u64 = 64 << 20;
+
+/// [`TITLE_OVERFLOW`], or 0 with `LARP_BLOB_TITLE_OVERFLOW=0` (the old
+/// behaviour: a title thread's blob is not kept when the queue is full).
+fn title_overflow() -> u64 {
+    static OVERFLOW: OnceLock<u64> = OnceLock::new();
+    *OVERFLOW.get_or_init(|| {
+        let on = std::env::var("LARP_BLOB_TITLE_OVERFLOW")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off"));
+        let overflow = if on { TITLE_OVERFLOW } else { 0 };
+        tracing::info!(
+            title_overflow_mb = overflow >> 20,
+            "pipeline blobs: a title thread's blob goes above the writers' queue's cap by this much instead of \
+             not being kept (LARP_BLOB_TITLE_OVERFLOW=0 keeps the old behaviour)"
+        );
+        overflow
+    })
+}
+
 thread_local! {
     /// This thread is a pipeline worker, which waits for room ([`waits_for_room`]).
     static WAITS_FOR_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -791,7 +838,8 @@ thread_local! {
 /// Called by each pipeline worker as it starts: its blobs wait up to
 /// [`ROOM_PATIENCE`] for room in the writers' queue. Every other thread
 /// (the title's, making a pipeline a draw waits for) waits for none: with
-/// the queue full, its blob is not kept.
+/// the queue full, its blob goes into [`TITLE_OVERFLOW`], and only past
+/// that is it not kept.
 pub(crate) fn waits_for_room() {
     WAITS_FOR_ROOM.set(true);
 }
@@ -871,30 +919,43 @@ fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
 
 /// Hands `blob` to the writer, once the writers' queue has room for it
 /// ([`QUEUED_BYTES`]): waited for here, before [`QUEUED`] is taken, so the
-/// lookups of other creating threads go on meanwhile. A blob that finds no
-/// room in this thread's patience ([`room_patience`]: a worker's
-/// [`ROOM_PATIENCE`], none for a title thread) is not kept.
+/// lookups of other creating threads go on meanwhile. A title thread's blob
+/// (no patience, [`room_patience`]) is kept above the queue's cap by up to
+/// [`TITLE_OVERFLOW`] instead, without waiting; a blob that fits neither is
+/// not kept.
 fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     let len = blob.len() as u64;
     let cap = queue_cap(crate::host::available_commit_headroom());
     let patience = room_patience();
+    let overflow = if patience.is_zero() { title_overflow() } else { 0 };
     let began = Instant::now();
-    let room = QUEUED_BYTES.acquire(len, cap, patience);
+    let room = QUEUED_BYTES.acquire(len, cap, overflow, patience);
     let waited = began.elapsed();
     if waited >= Duration::from_millis(1) {
         COUNTS.room_wait.add(waited);
     }
-    if !room {
+    let Some(room) = room else {
         if COUNTS.no_room.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 queued_mb = QUEUED_BYTES.queued() / 1_000_000,
                 cap_mb = cap / 1_000_000,
+                above_cap_mb = overflow / 1_000_000,
                 waited_ms = patience.as_millis() as u64,
                 "pipeline blobs: the writers' queue had no room for a blob, it is not kept and is compiled again \
                  (the first; the counts line has them all)"
             );
         }
         return;
+    };
+    if room == Room::AboveCap && COUNTS.above_cap.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            kept_mb = len / 1_000_000,
+            queued_mb = QUEUED_BYTES.queued() / 1_000_000,
+            cap_mb = cap / 1_000_000,
+            above_cap_mb = overflow / 1_000_000,
+            "pipeline blobs: a title thread's blob was kept above the writers' queue's cap (the first; the counts \
+             line has them all)"
+        );
     }
     COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
     let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1121,6 +1182,7 @@ fn say(at: &str) {
         queue_peak = COUNTS.queue_peak.load(Relaxed),
         queue_peak_mb = format_args!("{:.1}", COUNTS.queue_bytes_peak.load(Relaxed) as f64 / 1e6),
         not_kept_no_room = COUNTS.no_room.load(Relaxed),
+        kept_above_cap = COUNTS.above_cap.load(Relaxed),
         waits_for_room = %COUNTS.room_wait.text(),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
@@ -1131,8 +1193,8 @@ fn say(at: &str) {
         "pipeline blobs since the start: pipelines created with their blob and made without one (no entry \
          on disk, a damaged entry, or a blob the host refused, by result code), entries written by the writer \
          thread and their MB, its queue now and at most (entries and MB), blobs not kept for want of room in it, \
-         and the times: waits for room, writes, GetCachedBlob, reads, creation with a blob and without by kind, \
-         and the MB of the blobs created with by kind"
+         and those a title thread kept above its cap, and the times: waits for room, writes, GetCachedBlob, reads, \
+         creation with a blob and without by kind, and the MB of the blobs created with by kind"
     );
 }
 
@@ -1246,14 +1308,20 @@ mod tests {
     #[test]
     fn producers_wait_for_room_and_go_on_when_writers_drain() {
         let gate = Arc::new(ByteGate::new());
-        assert!(gate.acquire(60, 100, Duration::from_secs(5)));
+        assert_eq!(gate.acquire(60, 100, 0, Duration::from_secs(5)), Some(Room::Cap));
         let waiting = Arc::clone(&gate);
-        let (rx, returned) =
-            returns_within(move || waiting.acquire(60, 100, Duration::from_secs(10)), Duration::from_millis(200));
+        let (rx, returned) = returns_within(
+            move || waiting.acquire(60, 100, 0, Duration::from_secs(10)),
+            Duration::from_millis(200),
+        );
         assert!(!returned, "a producer over the cap must wait for room");
         assert_eq!(gate.queued(), 60);
         gate.release(60);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "room made, the producer goes on");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Some(Room::Cap)),
+            "room made, the producer goes on"
+        );
         assert_eq!(gate.queued(), 60);
         gate.release(60);
         assert_eq!(gate.queued(), 0);
@@ -1263,14 +1331,34 @@ mod tests {
     fn a_blob_over_the_cap_goes_alone_and_a_wait_is_bounded() {
         let gate = ByteGate::new();
         // Larger than the cap, into an empty queue: never a deadlock.
-        assert!(gate.acquire(500, 100, Duration::from_millis(50)));
+        assert_eq!(gate.acquire(500, 100, 0, Duration::from_millis(50)), Some(Room::Cap));
         // Nothing else fits beside it; the wait ends and the blob is not kept.
         let began = Instant::now();
-        assert!(!gate.acquire(1, 100, Duration::from_millis(50)));
+        assert_eq!(gate.acquire(1, 100, 0, Duration::from_millis(50)), None);
         assert!(began.elapsed() < Duration::from_secs(5));
         assert_eq!(gate.queued(), 500, "a blob refused room is not counted");
         gate.release(500);
-        assert!(gate.acquire(1, 100, Duration::from_millis(50)));
+        assert_eq!(gate.acquire(1, 100, 0, Duration::from_millis(50)), Some(Room::Cap));
+    }
+
+    #[test]
+    fn a_title_threads_blob_goes_above_the_cap_and_no_further() {
+        let gate = ByteGate::new();
+        // Up to the cap, as a worker's blob.
+        assert_eq!(gate.acquire(100, 100, 64, room_patience()), Some(Room::Cap));
+        // Above it by at most the overflow, without waiting.
+        let began = Instant::now();
+        assert_eq!(gate.acquire(64, 100, 64, room_patience()), Some(Room::AboveCap));
+        assert!(began.elapsed() < Duration::from_secs(1));
+        assert_eq!(gate.queued(), 164);
+        // Past cap + overflow: not kept, and still no wait.
+        assert_eq!(gate.acquire(1, 100, 64, room_patience()), None);
+        assert_eq!(gate.queued(), 164, "a blob refused room is not counted");
+        // A worker's blob takes no overflow (`LARP_BLOB_TITLE_OVERFLOW=0`, and
+        // every worker thread).
+        assert_eq!(gate.acquire(1, 100, 0, Duration::from_millis(10)), None);
+        gate.release(164);
+        assert_eq!(gate.queued(), 0);
     }
 
     #[test]
@@ -1278,9 +1366,9 @@ mod tests {
         // A title thread (any thread not marked) never waits.
         assert_eq!(room_patience(), Duration::ZERO);
         let gate = ByteGate::new();
-        assert!(gate.acquire(90, 100, room_patience()));
+        assert_eq!(gate.acquire(90, 100, 0, room_patience()), Some(Room::Cap));
         let began = Instant::now();
-        assert!(!gate.acquire(20, 100, room_patience()));
+        assert_eq!(gate.acquire(20, 100, 0, room_patience()), None);
         assert!(began.elapsed() < Duration::from_secs(1));
         // A pipeline worker does, up to its patience.
         let worker = std::thread::spawn(|| {
@@ -1352,7 +1440,7 @@ mod tests {
                 std::thread::spawn(move || {
                     for i in 0..50 {
                         let blob: Arc<[u8]> = Arc::from(vec![0u8; 1024]);
-                        assert!(gate.acquire(1024, 8 * 1024, Duration::from_secs(30)));
+                        assert_eq!(gate.acquire(1024, 8 * 1024, 0, Duration::from_secs(30)), Some(Room::Cap));
                         tx.send(Job::Entry { name: format!("{p}-{i}"), blob, replace: false }).unwrap();
                     }
                 })

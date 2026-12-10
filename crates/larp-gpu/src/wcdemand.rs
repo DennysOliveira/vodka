@@ -144,6 +144,14 @@ pub fn freeing(allocator: usize, at: usize) {
     }
 }
 
+/// Bytes of the heap committed for live allocations now (a page two
+/// allocations share counted for each), 0 while the heap is the title's
+/// own commit. `larp_hle`'s `XMemGetWorkingSetStatistics` counts the
+/// title's write-combined heap through this.
+pub fn committed() -> usize {
+    COUNTS[0].load(Relaxed) as usize
+}
+
 /// Bytes of the heap committed for live allocations now and at most (a
 /// page two allocations share counted for each), pages the handler
 /// committed for an access outside a live allocation, and commits the host

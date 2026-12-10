@@ -1564,6 +1564,48 @@ static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// The title's presents since the last frame line that left DLSS-G on (a
+/// generate request made for them), and those it did not, by why: what the
+/// frame line says ([`frame_line`]). Relaxed counters on the present path:
+/// nothing is allocated until the line.
+static SL_GENERATES: AtomicU64 = AtomicU64::new(0);
+/// The camera of the frame's dispatch was not the title's viewport record
+/// ([`View::of`]).
+static SL_SKIP_CAMERA: AtomicU64 = AtomicU64::new(0);
+/// A swap-chain resize turned DLSS-G off (one frame or more not generated to).
+static SL_SKIP_RESIZE: AtomicU64 = AtomicU64::new(0);
+/// DLSS-G still showed one frame a present this soon after a re-arm.
+static SL_SKIP_REARM: AtomicU64 = AtomicU64::new(0);
+/// DLSS-G showed one frame a present though asked for more.
+static SL_SKIP_STALL: AtomicU64 = AtomicU64::new(0);
+/// No dispatch this present, a frame read back at once, or no Reflex marker.
+static SL_SKIP_OTHER: AtomicU64 = AtomicU64::new(0);
+/// Streamline refused: constants, tags, a list of ours, or its options.
+static SL_SKIP_ERROR: AtomicU64 = AtomicU64::new(0);
+
+/// What the frame line (`crate::host`, about every 5 s) says of frame
+/// generation since the last: the title's presents DLSS-G was asked to
+/// generate to, and those it was not, by why. Empty where neither was
+/// counted, so a run without frame generation says nothing of it.
+pub(crate) fn frame_line() -> String {
+    let generates = SL_GENERATES.swap(0, Relaxed);
+    let [camera, resize, rearm, stall, other, error] = [
+        &SL_SKIP_CAMERA,
+        &SL_SKIP_RESIZE,
+        &SL_SKIP_REARM,
+        &SL_SKIP_STALL,
+        &SL_SKIP_OTHER,
+        &SL_SKIP_ERROR,
+    ]
+    .map(|counter| counter.swap(0, Relaxed));
+    if generates == 0 && camera + resize + rearm + stall + other + error == 0 {
+        return String::new();
+    }
+    format!(
+        " fg gen={generates} skip[cam={camera} resize={resize} rearm={rearm} stall={stall} other={other} err={error}]"
+    )
+}
+
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
@@ -1654,18 +1696,19 @@ fn streamline_frame(
     if let Some(p) = side.as_mut() {
         p.reap();
     }
-    let off = |earlier: &mut Option<View>, counter: &AtomicU64| {
+    let off = |earlier: &mut Option<View>, counter: &AtomicU64, why: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        why.fetch_add(1, Relaxed);
         *earlier = None;
         crate::streamline::dlssg(false, count);
         false
     };
     if plain {
-        return off(&mut earlier, &STEPPED_ASIDE);
+        return off(&mut earlier, &STEPPED_ASIDE, &SL_SKIP_OTHER);
     }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS) };
+    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, &SL_SKIP_OTHER) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return off(&mut earlier, &NO_CAMERA);
+        return off(&mut earlier, &NO_CAMERA, &SL_SKIP_CAMERA);
     };
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
@@ -1674,7 +1717,7 @@ fn streamline_frame(
         if !SAID.swap(true, Relaxed) {
             tracing::warn!("DLSS frame generation: a present without a Reflex frame; such frames are not generated to (said once)");
         }
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+        return off(&mut earlier, &FAILED[Generator::Dlss.index()], &SL_SKIP_OTHER);
     }
     // Track window focus so Alt-Tabbing never permanently exhausts SL_STUCK_TRIES
     // and regaining focus immediately re-arms Streamline DLSS-G.
@@ -1723,12 +1766,12 @@ fn streamline_frame(
     constants.reset = u8::from(reset);
     constants.motion_vectors_jittered = u8::from(inputs.vectors_jittered);
     if !crate::streamline::set_constants(frame, &constants) {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+        return off(&mut earlier, &FAILED[Generator::Dlss.index()], &SL_SKIP_ERROR);
     }
     if side.is_none() {
         *side = Presenting::new(host, swap_chain, (window, format));
     }
-    let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()]) };
+    let Some(p) = side.as_mut() else { return off(&mut earlier, &FAILED[Generator::Dlss.index()], &SL_SKIP_ERROR) };
     // The HUD-less colour, at the back buffer's size: the title's picture
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
@@ -1786,7 +1829,7 @@ fn streamline_frame(
     });
     p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
     if !ran || !tagged {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+        return off(&mut earlier, &FAILED[Generator::Dlss.index()], &SL_SKIP_ERROR);
     }
     static REARM_GRACE: AtomicU32 = AtomicU32::new(0);
     const POST_REARM_GRACE: u32 = 5;
@@ -1802,13 +1845,14 @@ fn streamline_frame(
         crate::streamline::dlssg(true, count)
     };
     let Some(active_count) = active_count else {
-        return off(&mut earlier, &FAILED[Generator::Dlss.index()]);
+        return off(&mut earlier, &FAILED[Generator::Dlss.index()], &SL_SKIP_ERROR);
     };
     if active_count != count {
         SL_EACH.store(active_count, Relaxed);
         GENERATED_EACH.store(active_count, Relaxed);
     }
     *earlier = Some(view);
+    SL_GENERATES.fetch_add(1, Relaxed);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
@@ -1831,6 +1875,13 @@ fn streamline_frame(
             0
         };
         crate::overlay::perf::presented_more(u64::from(extra));
+        // What the frame line counts: presents DLSS-G showed fewer frames to
+        // than asked for, in the grace after a re-arm or otherwise (not while
+        // the window is unfocused: DWM pauses its pacing there).
+        if presented < 2 && focused {
+            let counter = if status == 0 && grace > 0 { &SL_SKIP_REARM } else { &SL_SKIP_STALL };
+            counter.fetch_add(1, Relaxed);
+        }
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
         raise_most(&DLSS_MOST, most);
@@ -1913,6 +1964,7 @@ pub(crate) fn before_resize() {
         // Off for the resize (DLSS-G presents on a thread of its own while
         // on); the next frame with inputs turns it on again.
         crate::streamline::resizing();
+        SL_SKIP_RESIZE.fetch_add(1, Relaxed);
         *held(&SL_EARLIER) = None;
         if let Some(p) = held(&SL_SIDE).as_ref() {
             p.wait();
