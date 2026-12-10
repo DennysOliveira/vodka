@@ -1858,6 +1858,17 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Asks the store to trim now (a step of the streamed texture detail in
+/// `crate::cardmem`): the kept textures are dropped for the target at once,
+/// not at the next frame's [`submission`]. Skipped when the store's lock is
+/// held: its own trim is running under it, which is this trim.
+pub(crate) fn trim_kept() {
+    let Ok(mut g) = MIPS.try_lock() else { return };
+    if let Some(m) = g.as_mut() {
+        m.store.trim();
+    }
+}
+
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
 /// larpcity #3035): avoids acquiring the global `MIPS` mutex on every split
 /// submission within the same frame.
