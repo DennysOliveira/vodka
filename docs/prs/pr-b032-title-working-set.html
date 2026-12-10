@@ -1,0 +1,686 @@
+<!doctype html>
+<html lang="en" data-pr-slug="b032-title-working-set">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="generator" content="create-pr skill" />
+  <meta name="pr:branch" content="fleet/b032-title-working-set" />
+  <meta name="pr:base" content="main" />
+  <meta name="pr:author" content="DennysOliveira" />
+  <meta name="pr:number" content="" />
+  <meta name="pr:repo" content="DennysOliveira/vodka" />
+  <title>feat(xmem): opt-in title-only figure for XMemGetWorkingSetStatistics · PR pending</title>
+  <style>
+    :root {
+      --surface:        oklch(98%  0.003 250);
+      --surface-2:      oklch(96%  0.004 250);
+      --text:           oklch(20%  0.010 250);
+      --text-strong:    oklch(14%  0.012 250);
+      --muted:          oklch(50%  0.010 250);
+      --border:         oklch(90%  0.005 250);
+      --border-strong:  oklch(82%  0.006 250);
+      --accent:         oklch(48%  0.18  255);
+      --accent-soft:    oklch(94%  0.04  255);
+      --success:        oklch(48%  0.15  150);
+      --success-soft:   oklch(94%  0.04  150);
+      --danger:         oklch(50%  0.20   25);
+      --danger-soft:    oklch(94%  0.04   25);
+      --warning:        oklch(62%  0.15   80);
+
+      --font-prose: ui-serif, Georgia, Cambria, "Times New Roman", serif;
+      --font-ui:    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --font-mono:  ui-monospace, SFMono-Regular, "SF Mono", Consolas, "Liberation Mono", monospace;
+
+      --text-xs:   0.75rem;
+      --text-sm:   0.875rem;
+      --text-base: 1rem;
+      --text-md:   1.125rem;
+      --text-lg:   1.4rem;
+      --text-xl:   1.875rem;
+      --text-2xl:  2.5rem;
+
+      --space-1:  0.25rem;
+      --space-2:  0.5rem;
+      --space-3:  0.75rem;
+      --space-4:  1rem;
+      --space-6:  1.5rem;
+      --space-8:  2rem;
+      --space-12: 3rem;
+      --space-16: 4rem;
+      --space-24: 6rem;
+
+      --measure: 72ch;
+      --measure-wide: 100ch;
+      --radius: 4px;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --surface:        oklch(14%  0.008 250);
+        --surface-2:      oklch(18%  0.010 250);
+        --text:           oklch(92%  0.005 250);
+        --text-strong:    oklch(98%  0.006 250);
+        --muted:          oklch(62%  0.010 250);
+        --border:         oklch(24%  0.008 250);
+        --border-strong:  oklch(32%  0.010 250);
+        --accent:         oklch(72%  0.18  255);
+        --accent-soft:    oklch(22%  0.04  255);
+        --success:        oklch(72%  0.15  150);
+        --success-soft:   oklch(22%  0.04  150);
+        --danger:         oklch(72%  0.18   25);
+        --danger-soft:    oklch(22%  0.04   25);
+        --warning:        oklch(78%  0.15   80);
+      }
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html { scroll-behavior: smooth; }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+    }
+
+    body {
+      margin: 0;
+      background: var(--surface);
+      color: var(--text);
+      font-family: var(--font-prose);
+      font-size: var(--text-md);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    .container {
+      max-width: var(--measure);
+      margin-inline: auto;
+      padding-inline: var(--space-6);
+      padding-block: var(--space-12);
+    }
+
+    @media (min-width: 1024px) {
+      .container {
+        display: grid;
+        grid-template-columns: 220px minmax(0, var(--measure));
+        gap: var(--space-12);
+        max-width: calc(220px + var(--measure) + var(--space-12) + var(--space-12));
+      }
+    }
+
+    header[role="banner"] {
+      grid-column: 1 / -1;
+      border-block-end: 1px solid var(--border);
+      padding-block-end: var(--space-8);
+      margin-block-end: var(--space-12);
+    }
+
+    .pr-eyebrow {
+      font-family: var(--font-ui);
+      font-size: var(--text-xs);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-block-end: var(--space-3);
+    }
+
+    .pr-eyebrow .pr-number {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    h1.pr-title {
+      font-family: var(--font-prose);
+      font-size: var(--text-2xl);
+      font-weight: 700;
+      line-height: 1.15;
+      color: var(--text-strong);
+      margin: 0 0 var(--space-6);
+      letter-spacing: -0.015em;
+    }
+
+    .pr-title code {
+      font-family: var(--font-mono);
+      font-size: 0.85em;
+      background: var(--accent-soft);
+      color: var(--accent);
+      padding: 0.1em 0.35em;
+      border-radius: var(--radius);
+    }
+
+    .pr-metadata {
+      display: grid;
+      grid-template-columns: max-content 1fr;
+      column-gap: var(--space-6);
+      row-gap: var(--space-2);
+      margin: 0;
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+    }
+
+    .pr-metadata dt {
+      color: var(--muted);
+      font-weight: 500;
+    }
+
+    .pr-metadata dd {
+      margin: 0;
+      color: var(--text);
+    }
+
+    .pr-metadata code {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+      color: var(--text-strong);
+    }
+
+    nav[aria-label="Table of contents"] {
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+    }
+
+    @media (min-width: 1024px) {
+      nav[aria-label="Table of contents"] {
+        position: sticky;
+        top: var(--space-8);
+        align-self: start;
+        max-height: calc(100vh - var(--space-16));
+        overflow-y: auto;
+      }
+    }
+
+    nav[aria-label="Table of contents"] details {
+      margin: 0;
+    }
+
+    nav[aria-label="Table of contents"] summary {
+      font-weight: 600;
+      color: var(--muted);
+      text-transform: uppercase;
+      font-size: var(--text-xs);
+      letter-spacing: 0.08em;
+      cursor: pointer;
+      padding-block: var(--space-2);
+      list-style: none;
+    }
+
+    @media (min-width: 1024px) {
+      nav[aria-label="Table of contents"] details { open: open; }
+      nav[aria-label="Table of contents"] details summary { display: none; }
+    }
+
+    nav[aria-label="Table of contents"] ol {
+      list-style: none;
+      padding: 0;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+    }
+
+    nav[aria-label="Table of contents"] a {
+      color: var(--muted);
+      text-decoration: none;
+      display: block;
+      padding: var(--space-1) 0;
+      border-inline-start: 2px solid transparent;
+      padding-inline-start: var(--space-3);
+      transition: color 150ms ease-out, border-color 150ms ease-out;
+    }
+
+    nav[aria-label="Table of contents"] a:hover,
+    nav[aria-label="Table of contents"] a:focus-visible {
+      color: var(--accent);
+      border-inline-start-color: var(--accent);
+    }
+
+    main { min-width: 0; }
+
+    section {
+      margin-block-end: var(--space-16);
+    }
+
+    section:last-child {
+      margin-block-end: 0;
+    }
+
+    h2 {
+      font-family: var(--font-ui);
+      font-size: var(--text-lg);
+      font-weight: 600;
+      line-height: 1.2;
+      color: var(--text-strong);
+      margin: 0 0 var(--space-4);
+      letter-spacing: -0.01em;
+      scroll-margin-top: var(--space-8);
+    }
+
+    h3 {
+      font-family: var(--font-ui);
+      font-size: var(--text-md);
+      font-weight: 600;
+      color: var(--text-strong);
+      margin: var(--space-6) 0 var(--space-2);
+    }
+
+    p, ul, ol {
+      margin: 0 0 var(--space-4);
+    }
+
+    ul, ol {
+      padding-inline-start: 1.5em;
+    }
+
+    li + li {
+      margin-block-start: var(--space-2);
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-decoration-thickness: 1px;
+      text-underline-offset: 0.15em;
+    }
+
+    a:hover,
+    a:focus-visible {
+      text-decoration-thickness: 2px;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+      border-radius: var(--radius);
+    }
+
+    code, kbd, samp {
+      font-family: var(--font-mono);
+      font-size: 0.9em;
+      background: var(--surface-2);
+      color: var(--text-strong);
+      padding: 0.1em 0.35em;
+      border-radius: var(--radius);
+    }
+
+    pre {
+      max-width: var(--measure-wide);
+      overflow-x: auto;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: var(--space-4) var(--space-6);
+      font-size: var(--text-sm);
+      line-height: 1.5;
+      margin: 0 0 var(--space-4);
+    }
+
+    pre code {
+      background: none;
+      padding: 0;
+      color: var(--text);
+      font-size: inherit;
+    }
+
+    blockquote {
+      margin: 0 0 var(--space-4);
+      padding-inline-start: var(--space-4);
+      border-inline-start: 2px solid var(--border-strong);
+      color: var(--muted);
+      font-style: italic;
+    }
+
+    table {
+      width: 100%;
+      max-width: var(--measure-wide);
+      border-collapse: collapse;
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      margin-block-end: var(--space-4);
+    }
+
+    th, td {
+      text-align: start;
+      padding: var(--space-2) var(--space-3);
+      border-block-end: 1px solid var(--border);
+    }
+
+    th {
+      font-weight: 600;
+      color: var(--text-strong);
+      border-block-end: 1px solid var(--border-strong);
+    }
+
+    td.num {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      text-align: end;
+    }
+
+    td.added { color: var(--success); }
+    td.removed { color: var(--danger); }
+
+    .test-plan ul {
+      list-style: none;
+      padding: 0;
+    }
+
+    .test-plan li {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-2);
+      padding: var(--space-2) 0;
+    }
+
+    .test-plan input[type="checkbox"] {
+      margin-block-start: 0.3em;
+      accent-color: var(--accent);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--space-1);
+      padding: 0.15em 0.55em;
+      font-family: var(--font-ui);
+      font-size: var(--text-xs);
+      font-weight: 600;
+      border-radius: 999px;
+      letter-spacing: 0.02em;
+    }
+
+    .badge-success { background: var(--success-soft); color: var(--success); }
+    .badge-danger { background: var(--danger-soft); color: var(--danger); }
+    .badge-accent { background: var(--accent-soft); color: var(--accent); }
+    .badge-neutral { background: var(--surface-2); color: var(--muted); }
+
+    .badge-glyph {
+      display: inline-block;
+      width: 0.9em;
+      text-align: center;
+      font-weight: 700;
+    }
+
+    .commits {
+      list-style: none;
+      padding: 0;
+    }
+
+    .commits li {
+      display: grid;
+      grid-template-columns: max-content 1fr;
+      gap: var(--space-4);
+      padding: var(--space-3) 0;
+      border-block-end: 1px solid var(--border);
+    }
+
+    .commits li:last-child {
+      border-block-end: 0;
+    }
+
+    .commit-sha {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--muted);
+    }
+
+    .commit-msg {
+      font-family: var(--font-ui);
+      font-size: var(--text-sm);
+      color: var(--text);
+    }
+
+    .history-entry {
+      padding: var(--space-3) 0;
+      border-block-end: 1px solid var(--border);
+    }
+
+    .history-entry:last-child {
+      border-block-end: 0;
+    }
+
+    .history-time {
+      font-family: var(--font-mono);
+      font-size: var(--text-xs);
+      color: var(--muted);
+    }
+
+    footer {
+      grid-column: 1 / -1;
+      margin-block-start: var(--space-16);
+      padding-block-start: var(--space-6);
+      border-block-start: 1px solid var(--border);
+      font-family: var(--font-ui);
+      font-size: var(--text-xs);
+      color: var(--muted);
+    }
+
+    @media print {
+      :root {
+        --surface: white;
+        --surface-2: #f5f5f5;
+        --text: black;
+        --text-strong: black;
+        --muted: #444;
+        --border: #ccc;
+        --accent: black;
+      }
+      body { font-size: 11pt; }
+      .container { display: block; max-width: none; padding: 0; }
+      nav[aria-label="Table of contents"] { display: none; }
+      a { color: inherit; text-decoration: underline; }
+      a[href^="http"]::after { content: " (" attr(href) ")"; font-size: 0.85em; color: #666; }
+      section { page-break-inside: avoid; }
+      h1, h2, h3 { page-break-after: avoid; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <header role="banner">
+      <p class="pr-eyebrow">
+        Pull Request
+        <span aria-hidden="true"> · </span>
+        <span class="pr-number">pending</span>
+        <span aria-hidden="true"> · </span>
+        <span>DennysOliveira/vodka</span>
+      </p>
+      <h1 class="pr-title">feat(xmem): opt-in title-only figure for XMemGetWorkingSetStatistics</h1>
+      <dl class="pr-metadata">
+        <dt>Branch</dt>
+        <dd><code>fleet/b032-title-working-set</code></dd>
+
+        <dt>Base</dt>
+        <dd><code>main</code></dd>
+
+        <dt>Author</dt>
+        <dd>DennysOliveira</dd>
+
+        <dt>Created</dt>
+        <dd><time datetime="2026-12-10T22:44:34Z">2026-12-10 22:44 UTC</time></dd>
+
+        <dt>Updated</dt>
+        <dd><time datetime="2026-12-10T22:44:34Z">2026-12-10 22:44 UTC</time></dd>
+
+        <dt>Status</dt>
+        <dd><span class="badge badge-neutral">Pending</span></dd>
+      </dl>
+    </header>
+
+    <nav aria-label="Table of contents">
+      <details>
+        <summary>Contents</summary>
+        <ol>
+          <li><a href="#summary">Summary</a></li>
+          <li><a href="#motivation">Motivation</a></li>
+          <li><a href="#changes">Changes</a></li>
+          <li><a href="#test-plan">Test Plan</a></li>
+          <li><a href="#breaking">Breaking Changes</a></li>
+          <li><a href="#tickets">Linked Tickets</a></li>
+          <li><a href="#diffstat">Diff Statistics</a></li>
+          <li><a href="#commits">Commits</a></li>
+          <li><a href="#history">Update History</a></li>
+        </ol>
+      </details>
+    </nav>
+
+    <main>
+      <section id="summary" aria-labelledby="h-summary">
+        <h2 id="h-summary">Summary</h2>
+        <ul><li><code>LARP_XMEM_WS=title</code> makes <code>XMemGetWorkingSetStatistics</code> report the title's own committed console memory instead of the whole process commit.</li><li>Default <code>process</code> is exact v0.5.2 behaviour and cost; the first ask per session now logs one info line with <code>limit_mb</code> and <code>used_mb</code>.</li><li>Counted: <code>XMemVirtualAlloc</code> commits, physical pages committed for it, and the write-combined heap's live bytes, less <code>XMemTransferMemory</code>.</li></ul>
+      </section>
+
+      <section id="motivation" aria-labelledby="h-motivation">
+        <h2 id="h-motivation">Motivation</h2>
+        <p>v0.5.2 answers the title's memory query with <code>PagefileUsage</code> of the whole process, which includes the layer's copies of title memory and its card memory. On the test PC that is about 19.6 GB against the Series S title limit of 7,776 MiB, so a title that budgets streaming from this figure reads itself as about 2.5 times over budget. The ask was logged only at debug level, so no release log ever showed whether the title asks; the new info line answers that on the first run. The title-only figure is monotonic: the title frees its own reservations through the host's <code>VirtualFree</code>, which the layer does not see (<code>regions.rs:482-484</code>), so it can only read high over a long session.</p>
+      </section>
+
+      <section id="changes" aria-labelledby="h-changes">
+        <h2 id="h-changes">Changes</h2>
+        <h3>Console memory (`crates/larp-hle/src/modules/xmem.rs`)</h3><ul><li><code>TITLE_COMMITTED</code> counter with <code>title_commit</code> at commit sites and <code>title_release</code> at <code>XMemFreeDefault</code> and section drop (title mode only).</li><li><code>Uses</code> mode from <code>LARP_XMEM_WS</code> (<code>process</code> default, <code>title</code>), logged once; unknown values warn and fall back to <code>process</code>.</li><li>First ask logged at info: <code>title memory: the title asked how much it uses ... used_mb=</code>.</li></ul><h3>Write-combined heap (`crates/larp-gpu/src/wcdemand.rs`)</h3><ul><li><code>committed()</code> exposes the heap's live committed bytes.</li></ul>
+      </section>
+
+      <section id="test-plan" aria-labelledby="h-test-plan" class="test-plan">
+        <h2 id="h-test-plan">Test Plan</h2>
+        <ul><li><input type="checkbox" disabled>CI <code>vi-build</code> green, unit tests included.</li><li><input type="checkbox" disabled>Tester, any run: <code>launcher.log</code> or the game log shows the first <code>title memory: the title asked</code> line. If absent, the title never asks and the switch is inert.</li><li><input type="checkbox" disabled>Tester A/B, base drive 90 s + spin 60 s, 2 runs per arm: unset vs <code>LARP_XMEM_WS=title</code>. Compare P1, P0.1, <code>pipeline: stall</code> count, dedicated and shared VRAM, texture pop.</li><li><input type="checkbox" disabled>Edge: in the title arm, <code>used_mb</code> stays under <code>limit_mb</code> across a 20 min session.</li></ul>
+      </section>
+
+      <section id="breaking" aria-labelledby="h-breaking">
+        <h2 id="h-breaking">Breaking Changes</h2>
+        <p><em>N/A</em></p>
+      </section>
+
+      <section id="tickets" aria-labelledby="h-tickets">
+        <h2 id="h-tickets">Linked Tickets</h2>
+        <ul><li>backlog B032 (vi-perf)</li></ul>
+      </section>
+
+      <section id="diffstat" aria-labelledby="h-diffstat">
+        <h2 id="h-diffstat">Diff Statistics</h2>
+        <p>2 files changed, +153 −18</p>
+        <table><thead><tr><th>File</th><th>Added</th><th>Removed</th></tr></thead><tbody><tr><td><code>crates/larp-gpu/src/wcdemand.rs</code></td><td>+8</td><td>−0</td></tr><tr><td><code>crates/larp-hle/src/modules/xmem.rs</code></td><td>+145</td><td>−18</td></tr></tbody></table>
+      </section>
+
+      <section id="commits" aria-labelledby="h-commits">
+        <h2 id="h-commits">Commits</h2>
+        <ol class="commits">
+          <li><span class="commit-sha">2ce6619</span><span class="commit-msg">feat: tell the title its own memory in XMemGetWorkingSetStatistics</span></li>
+        </ol>
+      </section>
+
+      <section id="history" aria-labelledby="h-history">
+        <h2 id="h-history">Update History</h2>
+        <div class="history-entry"><time datetime="2026-12-10T22:44:34Z">2026-12-10 22:44 UTC</time> v1: Initial generation.</div>
+      </section>
+    </main>
+
+    <footer>
+      <p>
+        Generated by <code>create-pr</code> skill on
+        <time datetime="2026-12-10T22:44:34Z">2026-12-10 22:44 UTC</time>.
+        <span aria-hidden="true"> · </span>
+        Document version <code>v1</code>.
+      </p>
+    </footer>
+
+  </div>
+
+  <script type="application/json" id="pr-machine-data">
+{
+  "schemaVersion": 1,
+  "repo": "DennysOliveira/vodka",
+  "branch": "fleet/b032-title-working-set",
+  "base": "main",
+  "slug": "b032-title-working-set",
+  "pr": {
+    "number": null,
+    "url": null,
+    "status": "pending"
+  },
+  "author": "DennysOliveira",
+  "createdAt": "2026-12-10T22:44:34Z",
+  "updatedAt": "2026-12-10T22:44:34Z",
+  "docVersion": 1,
+  "title": "feat(xmem): opt-in title-only figure for XMemGetWorkingSetStatistics",
+  "summary": [
+    "`LARP_XMEM_WS=title` makes `XMemGetWorkingSetStatistics` report the title's own committed console memory instead of the whole process commit.",
+    "Default `process` is exact v0.5.2 behaviour and cost; the first ask per session now logs one info line with `limit_mb` and `used_mb`.",
+    "Counted: `XMemVirtualAlloc` commits, physical pages committed for it, and the write-combined heap's live bytes, less `XMemTransferMemory`."
+  ],
+  "motivation": "v0.5.2 answers the title's memory query with `PagefileUsage` of the whole process, which includes the layer's copies of title memory and its card memory. On the test PC that is about 19.6 GB against the Series S title limit of 7,776 MiB, so a title that budgets streaming from this figure reads itself as about 2.5 times over budget. The ask was logged only at debug level, so no release log ever showed whether the title asks; the new info line answers that on the first run. The title-only figure is monotonic: the title frees its own reservations through the host's `VirtualFree`, which the layer does not see (`regions.rs:482-484`), so it can only read high over a long session.",
+  "changes": [
+    {
+      "area": "Console memory (`crates/larp-hle/src/modules/xmem.rs`)",
+      "items": [
+        "`TITLE_COMMITTED` counter with `title_commit` at commit sites and `title_release` at `XMemFreeDefault` and section drop (title mode only).",
+        "`Uses` mode from `LARP_XMEM_WS` (`process` default, `title`), logged once; unknown values warn and fall back to `process`.",
+        "First ask logged at info: `title memory: the title asked how much it uses ... used_mb=`."
+      ]
+    },
+    {
+      "area": "Write-combined heap (`crates/larp-gpu/src/wcdemand.rs`)",
+      "items": [
+        "`committed()` exposes the heap's live committed bytes."
+      ]
+    }
+  ],
+  "testPlan": [
+    {
+      "label": "CI `vi-build` green, unit tests included.",
+      "checked": false
+    },
+    {
+      "label": "Tester, any run: `launcher.log` or the game log shows the first `title memory: the title asked` line. If absent, the title never asks and the switch is inert.",
+      "checked": false
+    },
+    {
+      "label": "Tester A/B, base drive 90 s + spin 60 s, 2 runs per arm: unset vs `LARP_XMEM_WS=title`. Compare P1, P0.1, `pipeline: stall` count, dedicated and shared VRAM, texture pop.",
+      "checked": false
+    },
+    {
+      "label": "Edge: in the title arm, `used_mb` stays under `limit_mb` across a 20 min session.",
+      "checked": false
+    }
+  ],
+  "breaking": [],
+  "tickets": [
+    {
+      "id": "backlog B032 (vi-perf)",
+      "url": null
+    }
+  ],
+  "diffStats": {
+    "filesChanged": 2,
+    "added": 153,
+    "removed": 18,
+    "files": [
+      {
+        "path": "crates/larp-gpu/src/wcdemand.rs",
+        "added": 8,
+        "removed": 0
+      },
+      {
+        "path": "crates/larp-hle/src/modules/xmem.rs",
+        "added": 145,
+        "removed": 18
+      }
+    ]
+  },
+  "commits": [
+    {
+      "sha": "2ce6619",
+      "subject": "feat: tell the title its own memory in XMemGetWorkingSetStatistics",
+      "author": "Dennys Oliveira",
+      "date": "2026-12-10T19:39:55-03:00"
+    }
+  ],
+  "history": [
+    {
+      "at": "2026-12-10T22:44:34Z",
+      "docVersion": 1,
+      "note": "Initial generation."
+    }
+  ]
+}
+  </script>
+</body>
+</html>

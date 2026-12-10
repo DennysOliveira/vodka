@@ -37,6 +37,33 @@ const MIB: usize = 1 << 20;
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+/// Bytes of console memory the title holds through this module: what
+/// `XMemVirtualAlloc` commits, the physical pages committed for it, and
+/// what its write-combined heap holds live (`larp_gpu::wcdemand`).
+/// `XMemGetWorkingSetStatistics` tells the title this instead of the
+/// process's commit under `LARP_XMEM_WS=title`.
+// shortcut: no release the title makes itself is seen (its `VirtualFree`
+// binds to the host's kernel32: the resolver asks our registry first and
+// no module here serves it), so a reservation it frees stays counted and
+// the figure can only read high; the alias pool's placeholders stay
+// uncommitted (their pages are the card's) and are not counted, which
+// reads low by that one reservation.
+static TITLE_COMMITTED: AtomicUsize = AtomicUsize::new(0);
+
+/// `bytes` of the title's console memory are committed now.
+fn title_commit(bytes: usize) {
+    TITLE_COMMITTED.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// `bytes` of it are back in the system's hands.
+fn title_release(bytes: usize) {
+    // Saturating: a range two paths both see released takes nothing more
+    // off than it added.
+    let _ = TITLE_COMMITTED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |at| {
+        Some(at.saturating_sub(bytes))
+    });
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -162,6 +189,12 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+        // The title's own memory; the write-combined heap is committed as
+        // the title allocates from it instead (`on_demand` dropped the
+        // bit), and counted there.
+        if kind & MEM_COMMIT != 0 {
+            title_commit(size);
+        }
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -327,6 +360,23 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            // The whole reservation `XMemAllocDefault` committed for it,
+            // its state and size asked of the host that holds it (one
+            // `VirtualAlloc2` made it, so one region answers). Only the
+            // title's own figure needs it: the default mode costs what it
+            // did.
+            if *USES == Uses::Title {
+                let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                if windows_sys::Win32::System::Memory::VirtualQuery(
+                    address,
+                    &mut info,
+                    size_of::<MEMORY_BASIC_INFORMATION>(),
+                ) != 0
+                    && info.State == MEM_COMMIT
+                {
+                    title_release(info.RegionSize);
+                }
+            }
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -485,6 +535,19 @@ unsafe impl Sync for Section {}
 
 impl Drop for Section {
     fn drop(&mut self) {
+        // Under `LARP_XMEM_WS=title`, the pages committed through its views
+        // (or whole, from the start) go back with it: the title's last view
+        // of them, or its `XMemFreePhysicalPages` of their pages, dropped
+        // the last reference. A section committed whole marks its last word
+        // whole too, past its page count. The default mode reads no bits.
+        if *USES == Uses::Title {
+            let pages: usize = self
+                .1
+                .iter()
+                .map(|word| word.load(Ordering::Relaxed).count_ones() as usize)
+                .sum();
+            title_release(pages.min(self.2 / PAGE) * PAGE);
+        }
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.0) };
     }
@@ -698,6 +761,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    if whole {
+        title_commit(size);
+    }
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -1237,9 +1303,15 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
+        // The pages this view committed first (another view of them sees
+        // the bit set and commits none) are the title's memory now.
+        let mut new = 0;
         for i in pages {
-            committed[i / 64].fetch_or(1 << (i % 64), Release);
+            if committed[i / 64].fetch_or(1 << (i % 64), Release) >> (i % 64) & 1 == 0 {
+                new += 1;
+            }
         }
+        title_commit(new * PAGE);
         return true;
     }
     let error = std::io::Error::last_os_error();
@@ -1392,8 +1464,38 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
+/// What `LARP_XMEM_WS` asks `title_used` to be (the module's text).
+#[derive(Clone, Copy, PartialEq)]
+enum Uses {
+    /// All the process has committed: the title's memory, the layer's
+    /// copies of it and the card's (v0.5.2).
+    Process,
+    /// The title's own console memory alone.
+    Title,
+}
+
+/// The mode, from `LARP_XMEM_WS` when first asked.
+static USES: LazyLock<Uses> = LazyLock::new(|| {
+    match std::env::var("LARP_XMEM_WS").as_deref().map(str::trim) {
+        Ok("title") => {
+            tracing::info!(
+                "title memory: LARP_XMEM_WS=title; the title is told its own committed memory"
+            );
+            Uses::Title
+        }
+        Ok("process") | Err(_) => Uses::Process,
+        Ok(other) => {
+            tracing::warn!(
+                "title memory: LARP_XMEM_WS={other} is neither process nor title; process is used"
+            );
+            Uses::Process
+        }
+    }
+});
+
+/// The title's budget and what it uses: our process's commit, or under
+/// `LARP_XMEM_WS=title` the title's own memory. No tools memory: a retail
+/// console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -1401,33 +1503,58 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
+    let used = match *USES {
+        Uses::Process => {
+            let mut counters = PROCESS_MEMORY_COUNTERS {
+                cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: our own process and a sized structure.
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+            counters.PagefileUsage
+        }
+        // What the title committed through this module and what its
+        // write-combined heap holds live, less what it handed to the
+        // system: the layer's copies of its bytes and the card's memory
+        // are not the title's whatever it budgets.
+        Uses::Title => (TITLE_COMMITTED.load(Ordering::Relaxed) + larp_gpu::wcdemand::committed())
+            .saturating_sub(TRANSFERRED.load(Ordering::Relaxed)),
+    };
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
     // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in one run's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // 1,024th: with `LARP_XMEM_WS=process` (the default) "used" is all the
+    // process has committed, the layer's own memory and the card's
+    // included (27 GB in one run's gameplay against a limit of 13.5 GB),
+    // which a title that budgets its streaming from these two figures
+    // reads as far over its limit; `title` tells it its own instead.
+    // shortcut: that figure is not yet perfect (the alias pool's
+    // placeholders and memory the title commits outside this module are
+    // not counted); extend it if this line shows the title asking.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
-    if asked.is_multiple_of(1024) {
+    if asked == 0 {
+        // The session's first asking, at the level the launcher logs by
+        // default: whether a run has this line answers whether the title
+        // asks at all, and what it is told.
+        tracing::info!(
+            asked = asked + 1,
+            which = _which,
+            own_memory = *USES == Uses::Title,
+            limit_mb = stats.title_limit >> 20,
+            used_mb = stats.title_used >> 20,
+            "title memory: the title asked how much it uses"
+        );
+    } else if asked.is_multiple_of(1024) {
         tracing::debug!(
             asked = asked + 1,
             which = _which,
+            own_memory = *USES == Uses::Title,
             limit_mb = stats.title_limit >> 20,
             used_mb = stats.title_used >> 20,
             "title memory: the title asked how much it uses"
