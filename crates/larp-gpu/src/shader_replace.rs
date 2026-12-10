@@ -211,7 +211,75 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER.get_or_init(|| folder().and_then(|dir| read_and_variant(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+}
+
+/// The variant folder behind `LARP_WATER_FIX`: `<folder>\waterfix` holds containers of the
+/// same names, compiled from the same sources with `LARP_WATER_FIX` set (`apps/larp/build.rs`),
+/// and its files replace the folder's own for their programs. Read after the folder, only
+/// when the switch asks for it; absent, nothing changes.
+const VARIANT: &str = "waterfix";
+
+/// Whether `LARP_WATER_FIX`'s value asks for the variant: `1`, `on`, `true` or `yes`.
+fn variant_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(text) = value.and_then(|v| v.to_str()) else {
+        return false;
+    };
+    matches!(text.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+fn variant_wanted() -> bool {
+    variant_asked(std::env::var_os("LARP_WATER_FIX").as_deref())
+}
+
+/// The folder's files, with the variant folder's over them when the switch asks for it.
+fn read_and_variant(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
+    let mut files = read(dir)?;
+    if variant_wanted() {
+        variant_over(dir, &mut files);
+    }
+    Ok(files)
+}
+
+/// Replaces, in `files`, the entries the variant folder holds for the same programs. A
+/// variant the reader refuses leaves the folder's own file in use.
+fn variant_over(dir: &Path, files: &mut HashMap<ReplacementKey, File>) {
+    let variant = dir.join(VARIANT);
+    if !variant.is_dir() {
+        tracing::info!(
+            folder = %variant.display(),
+            "water fix (LARP_WATER_FIX): no variant folder compiled; the folder's replacements are used"
+        );
+        return;
+    }
+    match read(&variant) {
+        Ok(mut more) => {
+            for (k, file) in more.iter_mut() {
+                let Some(base) = files.get(k) else { continue };
+                // A variant holds only a container: what its `.views`/`.interface` file declares
+                // stays the folder's (a program that does not translate keeps its interface).
+                if file.views.is_empty() {
+                    file.views.clone_from(&base.views);
+                }
+                file.heap |= base.heap;
+                if file.interface.is_none() {
+                    file.interface.clone_from(&base.interface);
+                }
+            }
+            let replaced = more.keys().filter(|k| files.contains_key(*k)).count();
+            files.extend(more);
+            tracing::info!(
+                folder = %variant.display(),
+                replacements = files.len(),
+                replaced,
+                "water fix (LARP_WATER_FIX): the variant folder's replacements are used"
+            );
+        }
+        Err(why) => tracing::warn!(
+            folder = %variant.display(),
+            "water fix (LARP_WATER_FIX) not used: {why}; the folder's replacements are used"
+        ),
+    }
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -898,7 +966,19 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key, retired};
+    use super::{ReplacementHash, key, retired, variant_asked};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn water_fix_asks_only_for_its_on_words() {
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert!(variant_asked(Some(OsStr::new(on))), "{on:?} asks for the variant");
+        }
+        for off in ["", "0", "off", "false", "no", "2", "true!", "1 1"] {
+            assert!(!variant_asked(Some(OsStr::new(off))), "{off:?} does not");
+        }
+        assert!(!variant_asked(None));
+    }
 
     #[test]
     fn retired_replacements_match_whole_names_only() {

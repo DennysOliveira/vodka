@@ -98,11 +98,13 @@ fn dxc() -> PathBuf {
 }
 
 /// One file compiled; written beside the output and renamed, so a reader
-/// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+/// never sees half a file, and on failure the old output stays. `defines`
+/// are dxc's `-D` arguments (the variant's, empty for the folder's own).
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defines: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(defines)
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -113,6 +115,13 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     }
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
+
+/// A source that names the macro `LARP_WATER_FIX` is compiled a second time, with it set, into
+/// `waterfix/` beside the folder's own containers. The layer uses that folder's in place of the
+/// folder's own when `LARP_WATER_FIX` asks for it (`crates/larp-gpu/src/shader_replace.rs`); the
+/// folder's own containers are what ships, and the translator is not involved either way.
+const VARIANT: &str = "LARP_WATER_FIX";
+const VARIANT_FOLDER: &str = "waterfix";
 
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
@@ -156,10 +165,24 @@ fn replacements() {
             continue;
         }
         let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+        let stale = |made: &Path| !modified(made).is_some_and(|at| Some(at) >= from && Some(at) >= include);
+        if stale(&to)
+            && let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, &[])
+        {
+            failed.push(e);
+        }
+        if !std::fs::read_to_string(path).is_ok_and(|text| text.contains(VARIANT)) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
+        let dir = out.join(VARIANT_FOLDER);
+        let to = dir.join(format!("{name}.dxil"));
+        if !stale(&to) {
+            continue;
+        }
+        let compiled = std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))
+            .and_then(|()| compile(compiler.get_or_insert_with(dxc), path, &to, profile, &["-D", "LARP_WATER_FIX=1"]));
+        if let Err(e) = compiled {
             failed.push(e);
         }
     }
