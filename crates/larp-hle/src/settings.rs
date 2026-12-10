@@ -1019,6 +1019,8 @@ mod tests {
             input(0, false);
         };
         press(TOGGLE);
+        // The first page opens on the camera's auto-center row.
+        press(DOWN);
         press(CONFIRM);
         press(RIGHT);
         press(CONFIRM);
