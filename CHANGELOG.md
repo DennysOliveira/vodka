@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — Water In-Scatter Guards Behind `LARP_WATER_FIX` (Issue #11, No Shader Recompile)
+
+- **Blue outline / pale blue shards where an object meets the water (issue #11; reproducible with Deep Surface
+  Quality *High*, gone at *Ultra*):** the water's volumetric pass `CS_TransmissionVolumetrics`
+  (`6871d6e4b3ac9a10`) is also compiled with guards on the values it averages and writes. The pass keeps the
+  console's arithmetic, and at a silhouette a lane's taps are degenerate (the character's depth beside the
+  water's): an `rsqrt` of a zero length, a `log2` of zero or an `exp2` past 128 there makes an infinity or a
+  NaN that nothing filters before it reaches the tile's froxel-slice average and the pixel's in-scatter, which
+  the composite multiplies by the water's colour and paints (the pale rim). With the switch on, a non-finite
+  value is written as no in-scatter and full transmittance, a lane that carries one takes no part in its
+  tile's sums, and a slice range is kept inside the volume. **Opt-in** (`LARP_WATER_FIX=1`, also
+  `on`/`true`/`yes`) until it is measured on the target PC; unset or `0` runs the `v0.5.2` container.
+  - A source that names `LARP_WATER_FIX` is compiled twice by the program's build: as it is (which is what
+    ships) and with the macro set into `shader-replace\waterfix\`, which the switch selects
+    (`shaders/replace/README.md`). No translator or shader-cache change: no compiled shader is invalidated.
+
 ## 0.5.2 — DLSS Frame Gen Pacing Fix, Explicit VSync, Deferred-List Crash Fix, RT Compaction, Weather Fix & Community PRs (No Full Shader Recompile)
 
 Drop-in update over `v0.5.0`/`v0.5.1` with **zero shader-translator cache invalidation** (all `v0.5.0` compiled shaders stay intact; only the single particle light-atlas replacement shader `2561af9577c47289` recompiles):

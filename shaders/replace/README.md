@@ -268,8 +268,22 @@ reflection stripped). A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
 
+## A variant behind `LARP_WATER_FIX`
+
+One change that needs measuring before it ships can sit in the same source, compiled twice: a source that
+names the macro `LARP_WATER_FIX` is compiled as it is (into the folder, which is what ships) and again with
+the macro set into `waterfix/` beside it. `LARP_WATER_FIX=1` (or `on`, `true`, `yes`) makes the layer use
+`waterfix/`'s containers in place of the folder's own for the programs they hold; unset, or `0`, the
+folder's own are used. A variant file carries only a container: the `.views` declaration and `.interface`
+file beside the source stay the folder's. Everything else is a replacement's
+(`crates/larp-gpu/src/shader_replace.rs`, which reads the variant folder; the translator is not involved, so
+no shader-cache entry changes either way).
+
 ## What the log says
 
+- `water fix (LARP_WATER_FIX): the variant folder's replacements are used` with the folder, the usable files
+  and how many replaced the folder's own, when the switch asks for `waterfix/`; a variant folder that was not
+  compiled, or one refused, says so instead and the folder's own are used.
 - `shader replacements` with the folder, the usable files, those with declared structure views, those with an
   interface (`with_interface`) and the refused files, at the first program looked up; before it, `shader replacement refused: <why>` for each file that is
   misnamed, not a DXIL container, of another stage than its name, or carries a root signature, and for each

@@ -183,6 +183,18 @@ float fmax_c(float a, float b) { uint o = asuint(a) | asuint(b); P float r = max
 float med3(float a, float b, float c) { P float lo = min(a, b); P float r = isnan(a) ? min(lo, c) : max(lo, min(max(a, b), c)); return r; }
 float fract_c(float x) { P float f = frac(x); return f >= 1.0f ? asfloat(0x3f7fffffu) : f; }
 float rcp_c(float x) { P float r = 1.0f / x; return r; }
+
+#if defined(LARP_WATER_FIX)
+// A value that is not a number is replaced, never written or summed. The pass's own arithmetic
+// has the console's shape: an rsqrt of a zero length, a log2 of a zero, or an exp2 past 128 make
+// an infinity or a NaN for a lane at a silhouette, and nothing in the console's text filters one:
+// a lane's value reaches its 8 x 8 tile's froxel slice (the average) and its pixel (the outputs),
+// and the composite multiplies it by the water's colour, so a non-finite there paints the pixel
+// with it. `crates/larp-gpu/src/shader_replace.rs` reads this file's `waterfix/` variant when
+// `LARP_WATER_FIX` is set; without the macro the file is the console's arithmetic unchanged.
+float3 finite_or(float3 v, float3 else_) { return all(isfinite(v)) ? v : else_; }
+float finite_or(float v, float else_) { return isfinite(v) ? v : else_; }
+#endif
 float sat(float x) { P float r = saturate(x); return r; }
 float h_lo(uint w) { return f16tof32(w); }
 float h_hi(uint w) { return f16tof32(w >> 16u); }
@@ -395,6 +407,11 @@ uint2 group_min_max(bool act, uint lo, uint hi)
 struct Sums { float3 s, t; float n; };
 Sums group_sums(bool act, float3 s, float3 t)
 {
+#if defined(LARP_WATER_FIX)
+    // A lane whose own in-scatter went non-finite takes no part in the tile's sums: one such
+    // lane would otherwise make the whole tile's average non-finite (`store_slices`).
+    act = act && all(isfinite(s)) && all(isfinite(t));
+#endif
     meet_put(0u, asuint(WaveActiveSum(act ? s.x : 0.0f)));
     meet_put(1u, asuint(WaveActiveSum(act ? s.y : 0.0f)));
     meet_put(2u, asuint(WaveActiveSum(act ? s.z : 0.0f)));
@@ -1984,6 +2001,16 @@ void store_slices(int lo, int top, float3 sumS, float3 sumT, float count, uint f
     P float r = rcp_c(count);
     P float3 aS = float3(lmul(sumS.x, r), lmul(sumS.y, r), lmul(sumS.z, r));
     P float3 aT = float3(lmul(sumT.x, r), lmul(sumT.y, r), lmul(sumT.z, r));
+#if defined(LARP_WATER_FIX)
+    // One slice covers the tile for the composite: an average that is not a number would
+    // spread over every pixel of the tile, so it becomes no in-scatter and full transmittance.
+    if (!(count > 0.0f)) return;
+    aS = finite_or(aS, float3(0.0f, 0.0f, 0.0f));
+    aT = finite_or(aT, float3(1.0f, 1.0f, 1.0f));
+    lo = max(lo, 0);
+    top = min(top, 67);
+    if (lo > top) return;
+#endif
     RWTexture3D<float4> v1e0 = ResourceDescriptorHeap[sB_1e0];
     RWTexture3D<float4> v200 = ResourceDescriptorHeap[sB_200];
     int z = lo;
@@ -2006,10 +2033,22 @@ void run_copy(bool inc, uint lx, uint ly)
     if (lx == 0u && ly == 0u) { g_lds[0] = 0u; g_lds[1] = 0xffffffffu; }
     GroupMemoryBarrierWithGroupSync();
     uint key = (ly << 8u) | lx;                                   // 0x36c
+#if defined(LARP_WATER_FIX)
+    // The key carries the f16 of a distance: a non-finite one would name a lane whose slice
+    // range is useless and, as the console's own infinity would, take the tile's least or
+    // greatest (the lane's slices are then one slice of nothing, from store_slices' guard).
+    P float kz21 = isfinite(K.z21) ? max(K.z21, 0.0f) : 65504.0f;
+    P float kdist = isfinite(K.dist) ? max(K.dist, 0.0f) : 0.0f;
+    if (inc) {
+        InterlockedMin(g_lds[1], (f16_bits(kz21) << 16u) | key);  // 0x3c0
+        InterlockedMax(g_lds[0], (f16_bits(kdist) << 16u) | key); // 0x414
+    }
+#else
     if (inc) {
         InterlockedMin(g_lds[1], (f16_bits(K.z21) << 16u) | key); // 0x3c0
         InterlockedMax(g_lds[0], (f16_bits(K.dist) << 16u) | key);// 0x414
     }
+#endif
     GroupMemoryBarrierWithGroupSync();
     uint kmax = g_lds[0], kmin = g_lds[1];                        // 0x4b4
     // LDS is written again only by the next copy, after that copy's first meeting.
@@ -2598,6 +2637,15 @@ void run_copy(bool inc, uint lx, uint ly)
         RWTexture2D<float4> o1c0 = ResourceDescriptorHeap[sB_1c0];
         RWTexture2D<float4> o220 = ResourceDescriptorHeap[sB_220];
         bool none = 0.0f == fmax_c(K.o19, K.o20);                 // 0x57f4, 0x5808
+#if defined(LARP_WATER_FIX)
+        // The composite multiplies these by the water's own colour: an in-scatter or transmittance
+        // that is not a number there paints the pixel with it (a pale rim along a silhouette), so a
+        // lane that carries one writes no in-scatter and full transmittance instead.
+        S = finite_or(S, float3(0.0f, 0.0f, 0.0f));
+        T = finite_or(T, float3(1.0f, 1.0f, 1.0f));
+        F = finite_or(F, float3(0.0f, 0.0f, 0.0f));
+        D = finite_or(D, 1.0f);
+#endif
         o260[uint2(K.px, K.py)] = float4(lmul(a120_4, S.x), lmul(a120_4, S.y), lmul(a120_4, S.z), 0.0f);   // 0x585c
         o240[uint2(K.px, K.py)] = float4(none ? 0.0f : T.x, none ? 0.0f : T.y, none ? 0.0f : T.z, 1.0f);   // 0x5864
         o1c0[uint2(K.px, K.py)] = float4(D, 0.0f, 0.0f, 0.0f);    // 0x586c
